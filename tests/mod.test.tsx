@@ -131,8 +131,8 @@ test('연결 → 질문 중에는 답변 필요, 해결되면 해제. 확인은 
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await ui.find({ type: 'Text', text: /답변 필요 1건\/1작업/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /! 답변 필요/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /답변 \[1\/1\]/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /\[! 답변\]/ })).toBeDefined()
     await ui.unmount()
   }
 
@@ -154,7 +154,7 @@ test('연결 → 질문 중에는 답변 필요, 해결되면 해제. 확인은 
   await clock.advance(400)
   await run('adash')
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await after.find({ type: 'Text', text: /답변 필요 0건\/0작업/ })).toBeDefined()
+  expect(await after.find({ type: 'Text', text: /답변 \[0\/0\]/ })).toBeDefined()
   await after.unmount()
 })
 
@@ -168,7 +168,9 @@ test('좁은 화면에서도 타이틀·잔여 수가 보인다 (표 → 압축 
   await run('adash')
   const narrow = { ...PANE, props: { ...PANE.props, bodyColumns: 40 } }
   const ui = await $.ui.mount({ ...narrow, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /잔여 2\/3 · 완료 1/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Task \[2\/3\]/ })).toBeDefined()
+  // 한 줄에 [경로] [Agent] [Token]과 Task 이모지(완료 1·나머지 2)가 함께 나온다.
+  expect(await ui.find({ type: 'Text', text: /\[미수집\].*✅/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
   await ui.unmount()
 })
@@ -262,7 +264,7 @@ test('다른 터미널 작업이 있으면 한 화면에 함께 보인다 (한 �
   await run('adash-link', jobIdOf(imported.text))
   await run('adash')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /작업 2 / })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /작업 \[2\]/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /다른 터미널 작업/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
   await ui.unmount()

@@ -23,13 +23,13 @@ import {
   latestRuns,
   matchesFilter,
   pad,
-  remainingShort,
   remainingText,
   shortHome,
   sortRuns,
   sparkline,
   sumTotals,
   summarize,
+  taskGlyphs,
   unacknowledged,
   usageText,
   viewOfRun,
@@ -106,23 +106,20 @@ function questionSummary(v: RunView, now: number): string {
 
 // ------------------------------------------------------------------ 공통 요약
 
+/** `작업 [3]  진행 [3]  답변 [2/2]  Task [12/19]` + 구분선. 답변은 [질문 수/답변이 필요한 작업 수], Task는 [잔여/전체]. */
 function SummaryHeader(a: PaneArgs, t: Totals): RenderChildren {
   const { Box, Text } = a.els
-  const tokens =
-    t.tokens === null
-      ? '관측 Token 미수집'
-      : `관측 Token ${formatTokens(t.tokens)}${t.tokensPartial ? ' [일부 미수집]' : ''}`
   return (
     <Box flexDirection="column">
-      <Text bold>Agent Dashboard</Text>
-      <Text>
-        작업 {t.jobs}  진행 {t.liveRuns}  답변 필요 {t.questions}건/{t.answerRuns}작업  잔여 Task{' '}
-        {t.tasksValid === 0 ? '미정의' : `${t.tasksRemaining}/${t.tasksValid}`}
-      </Text>
-      <Text>
-        Agent 실행 {t.agentsRunning} / 전체 {t.agentsTotal}  {tokens}
-      </Text>
-      <Text dimColor>Agent 수는 실행마다 Main 1명과 하위 Agent를 더한 값입니다.</Text>
+      <Box gap={2}>
+        <Text bold>{`작업 [${t.jobs}]`}</Text>
+        <Text bold>{`진행 [${t.liveRuns}]`}</Text>
+        <Text bold color={t.questions > 0 ? 'warning' : undefined}>
+          {`답변 [${t.questions}/${t.answerRuns}]`}
+        </Text>
+        <Text bold>{`Task [${t.tasksValid === 0 ? '미정의' : `${t.tasksRemaining}/${t.tasksValid}`}]`}</Text>
+      </Box>
+      <Text dimColor>{'─'.repeat(Math.max(10, a.columns - 2))}</Text>
       {a.records.skipped > 0 && (
         <Text color="warning">
           수집 오류: 읽지 못한 기록 {a.records.skipped}개를 건너뛰었습니다. 진단 탭에서 확인하세요.
@@ -225,6 +222,35 @@ function Pager(a: PaneArgs, total: number, size: number): RenderChildren {
 
 // ------------------------------------------------------------------ 작업별 현황
 
+/** 행 하나에 그리는 Task 이모지 최대 개수. 넘으면 ` +N`으로 줄인다. */
+const GLYPH_MAX = 10
+/** 각 칸의 폭. 줄을 맞추려고 바깥쪽에서 채운다. */
+const W_STATUS = 8 // [! 답변]
+const W_HOME = 18 // […/project/temp]
+const W_AGENT = 5 // [12]
+const W_TOKEN = 8 // [737K+] [미수집]
+
+/** 행의 [Home] [Agent] [Token] 칸과 Task 이모지 줄. 못 읽은 값은 0이 아니라 미수집(?)으로 둔다. */
+function sessionCells(v: RunView): { home: string; agent: string; token: string; glyphs: string } {
+  const led = v.snap?.usage
+  const token =
+    led === undefined || led.totals === null
+      ? '[미수집]'
+      : `[${formatTokens(sumTotals(led.totals))}${led.missingSteps > 0 ? '+' : ''}]`
+  const g = taskGlyphs(v.tasks, GLYPH_MAX)
+  return {
+    home: `[${shortHome(v.job.home)}]`,
+    agent: `[${v.agents.collected ? v.agents.total : '?'}]`,
+    token,
+    glyphs: v.counts.valid === 0 ? '미정의' : g.text + (g.more > 0 ? ` +${g.more}` : ''),
+  }
+}
+
+/**
+ * 세션 한 줄: `[! 답변] [제목] […/project/temp] [2] [737K] ✅✅✅🟩🟩`
+ * 순서는 [상태] [제목] [경로] [Agent 수] [Token] Task 이모지.
+ * Agent는 Main과 하위 Agent를 더한 전체 수, Token은 관측한 입력·출력·캐시 합, `+`는 일부 미수집.
+ */
 function JobRow(a: PaneArgs, v: RunView, isWide: boolean, titleWidth: number, hasFresh: boolean): RenderChildren {
   const { Box, Button, Text } = a.els
   const b = badgeOf(v)
@@ -235,19 +261,20 @@ function JobRow(a: PaneArgs, v: RunView, isWide: boolean, titleWidth: number, ha
   const now = a.records.builtAt
   const select = (): void =>
     a.act.setView(s => ({ ...s, selectedRunId: v.run.runId, tab: 'detail', page: 0 }))
-  const badge = isAnswer ? '! 답변 필요' : `${b.mark} ${b.label}`
-  const conn = v.connectivity === 'connected' || v.runState === 'completed' ? '' : ` [${CONN_LABEL[v.connectivity]}]`
+  const badge = `[${b.mark} ${b.label}]`
+  const conn = v.connectivity === 'connected' || v.runState === 'completed' ? '' : ` (${CONN_LABEL[v.connectivity]})`
+  const c = sessionCells(v)
 
   const body = isWide ? (
     <Button key={`row-${v.run.runId}`} plain onPress={select}>
       <Text color={color} bold={isAnswer} inverse={isPulsing}>
-        {pad(badge, 13)}
+        {pad(badge, W_STATUS)}
       </Text>
-      <Text bold> {pad(v.job.title + conn, titleWidth)}</Text>
-      <Text dimColor> {pad(shortHome(v.job.home), 16)}</Text>
-      <Text> {pad(remainingShort(v.counts), 7)}</Text>
-      <Text> {pad(v.agents.collected ? `${v.agents.running}/${v.agents.total}` : '미수집', 7)}</Text>
-      <Text> {pad(v.snap?.usage.totals ? formatTokens(sumTotals(v.snap.usage.totals)) : '미수집', 8)}</Text>
+      <Text bold> {`[${pad(v.job.title + conn, titleWidth)}]`}</Text>
+      <Text dimColor> {pad(c.home, W_HOME)}</Text>
+      <Text> {pad(c.agent, W_AGENT)}</Text>
+      <Text> {pad(c.token, W_TOKEN)}</Text>
+      <Text> {c.glyphs}</Text>
     </Button>
   ) : (
     <Box flexDirection="column">
@@ -255,12 +282,11 @@ function JobRow(a: PaneArgs, v: RunView, isWide: boolean, titleWidth: number, ha
         <Text color={color} bold={isAnswer} inverse={isPulsing}>
           {badge}
         </Text>
-        <Text bold> {v.job.title}</Text>
-        <Text dimColor>{conn}</Text>
+        <Text bold> {`[${v.job.title}${conn}]`}</Text>
       </Button>
       <Text dimColor>
         {'  '}
-        {remainingText(v.counts)}
+        {c.home} {c.agent} {c.token} {c.glyphs}
       </Text>
     </Box>
   )
@@ -269,12 +295,6 @@ function JobRow(a: PaneArgs, v: RunView, isWide: boolean, titleWidth: number, ha
     return (
       <Box key={`wrap-${v.run.runId}`} flexDirection="column" paddingX={1}>
         {body}
-        {!isWide && (
-          <Text dimColor>
-            {'  '}
-            {shortHome(v.job.home)} · {agentsText(v.agents)} · {usageText(v.snap?.usage)}
-          </Text>
-        )}
       </Box>
     )
   }
@@ -286,12 +306,6 @@ function JobRow(a: PaneArgs, v: RunView, isWide: boolean, titleWidth: number, ha
         {'  '}
         {questionSummary(v, now)}
       </Text>
-      {!isWide && (
-        <Text dimColor>
-          {'  '}
-          {shortHome(v.job.home)} · {agentsText(v.agents)} · {usageText(v.snap?.usage)}
-        </Text>
-      )}
     </Box>
   )
 }
@@ -312,15 +326,13 @@ function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
   const size = isWide ? Math.max(4, a.rows - 18) : Math.max(2, Math.floor((a.rows - 18) / 4))
   const page = Math.min(v.page, Math.max(0, Math.ceil(filtered.length / size) - 1))
   const slice = filtered.slice(page * size, page * size + size)
-  const titleWidth = Math.max(12, a.columns - (13 + 16 + 7 + 7 + 8 + 7))
+  // 제목 칸 = 전체 폭 - (상태·경로·Agent·Token 칸, 칸 사이 공백 5, 제목 괄호 2, 테두리 2) - Task 이모지 칸
+  const maxValid = slice.reduce((m, r) => Math.max(m, r.counts.valid), 0)
+  const glyphCols = Math.max(6, Math.min(maxValid, GLYPH_MAX) * 2 + (maxValid > GLYPH_MAX ? 4 : 0))
+  const titleWidth = Math.max(12, a.columns - (W_STATUS + W_HOME + W_AGENT + W_TOKEN + 5 + 2 + 2) - glyphCols)
   const fresh = new Set(unacknowledged(a.records.questions, v.acknowledged).map(q => q.runId))
   return (
     <Box flexDirection="column">
-      {isWide && (
-        <Text dimColor>
-          {pad('상태', 13)} {pad('타이틀', titleWidth)} {pad('Home', 16)} {pad('잔여', 7)} {pad('Agent', 7)} {pad('Token', 8)}
-        </Text>
-      )}
       {slice.length === 0 && (
         <Text dimColor>
           {views.length === 0

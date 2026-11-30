@@ -29,6 +29,7 @@ import {
   sortRuns,
   sparkline,
   summarize,
+  taskGlyphs,
   unacknowledged,
   usageText,
 } from '../src/domain'
@@ -365,6 +366,24 @@ test('폭 계산: 한글은 2칸, 자르기·채우기가 칸 수를 지킨다',
   expect(displayWidth(clip('통합 테스트 자동화', 8))).toBeLessThanOrEqual(8)
   expect(displayWidth(pad('가', 6))).toBe(6)
   expect(clip('abc', 10)).toBe('abc')
+})
+
+test('Task 이모지: 완료·진행·대기·막힘만 그리고 취소는 뺀다. 넘치면 개수로 줄인다', () => {
+  const tasks = [
+    task('1', 'completed'),
+    task('2', 'completed'),
+    task('3', 'in_progress'),
+    task('4', 'pending'),
+    task('5', 'blocked'),
+    task('6', 'cancelled'),
+  ]
+  expect(taskGlyphs(tasks, 10)).toEqual({ text: '✅✅🟩⬜🟥', more: 0 })
+  expect(taskGlyphs(tasks, 3)).toEqual({ text: '✅✅🟩', more: 2 })
+})
+
+test('폭 계산: 이모지는 2칸', () => {
+  expect(displayWidth('✅🟩⬜')).toBe(6)
+  expect(displayWidth(pad('✅✅', 8))).toBe(8)
 })
 
 test('대기 시간 표시', () => {

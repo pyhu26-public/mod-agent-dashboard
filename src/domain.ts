@@ -10,6 +10,7 @@ import type {
   RunState,
   SessionSnapshot,
   TaskItem,
+  TaskState,
   UsageLedger,
   UsageTotals,
 } from '../types'
@@ -65,6 +66,27 @@ export function remainingText(c: TaskCounts): string {
 /** 표 안에서 쓰는 짧은 형태. `3/10` */
 export function remainingShort(c: TaskCounts): string {
   return c.valid === 0 ? '미정의' : `${c.remaining}/${c.valid}`
+}
+
+/** Task 하나를 이모지 한 칸으로. 취소한 Task는 그리지 않는다(분모에서도 빠진다). */
+export const TASK_GLYPH: Record<TaskState, string> = {
+  completed: '✅',
+  in_progress: '🟩',
+  pending: '⬜',
+  blocked: '🟥',
+  cancelled: '',
+}
+
+/** `✅✅✅🟩🟩`. max개를 넘으면 앞의 max개만 그리고 나머지 개수를 돌려준다. */
+export function taskGlyphs(tasks: readonly TaskItem[], max: number): { text: string; more: number } {
+  const shown = tasks.filter(t => t.state !== 'cancelled')
+  return {
+    text: shown
+      .slice(0, max)
+      .map(t => TASK_GLYPH[t.state])
+      .join(''),
+    more: Math.max(0, shown.length - max),
+  }
 }
 
 // ---------------------------------------------------------------- Agent 집계
@@ -447,7 +469,13 @@ function charWidth(code: number): number {
     (code >= 0xf900 && code <= 0xfaff) ||
     (code >= 0xfe30 && code <= 0xfe6f) ||
     (code >= 0xff00 && code <= 0xff60) ||
-    (code >= 0xffe0 && code <= 0xffe6)
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    // 이모지: 터미널에서 2칸을 차지한다. (✅ ⬜ ❌ 와 🟩 🟥 같은 색 네모)
+    (code >= 0x1f300 && code <= 0x1faff) ||
+    code === 0x2705 ||
+    code === 0x274c ||
+    code === 0x2b1b ||
+    code === 0x2b1c
   ) {
     return 2
   }
