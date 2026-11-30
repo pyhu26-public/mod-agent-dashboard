@@ -1,0 +1,523 @@
+// 순수 계산 코드. 저장소·화면·모델 호출을 하지 않는다. (설계안 7, 13장)
+
+import type {
+  AgentRecord,
+  Connectivity,
+  JobDefinition,
+  Question,
+  Records,
+  RunDefinition,
+  RunState,
+  SessionSnapshot,
+  TaskItem,
+  UsageLedger,
+  UsageTotals,
+} from '../types'
+
+/** heartbeat가 이 시간(ms)을 넘기면 우선 stale로 본다. (설계안 16장) */
+export const STALE_MS = 45_000
+
+export const emptyTotals = (): UsageTotals => ({
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+})
+
+export const emptyLedger = (): UsageLedger => ({
+  totals: null,
+  byAgent: {},
+  minutes: {},
+  seen: [],
+  observedSteps: 0,
+  missingSteps: 0,
+  firstObservedAt: null,
+})
+
+// ---------------------------------------------------------------- Task 집계
+
+export type TaskCounts = {
+  /** 취소되지 않은 원본 Task 수. */
+  valid: number
+  remaining: number
+  done: number
+  cancelled: number
+}
+
+export function countTasks(tasks: readonly TaskItem[]): TaskCounts {
+  let remaining = 0
+  let done = 0
+  let cancelled = 0
+  for (const t of tasks) {
+    if (t.state === 'cancelled') cancelled += 1
+    else if (t.state === 'completed') done += 1
+    else remaining += 1
+  }
+  return { valid: remaining + done, remaining, done, cancelled }
+}
+
+/** `잔여 3/10 · 완료 7`. 유효 Task가 0개면 완료율을 계산하지 않는다. */
+export function remainingText(c: TaskCounts): string {
+  if (c.valid === 0) return 'Task 미정의'
+  return `잔여 ${c.remaining}/${c.valid} · 완료 ${c.done}`
+}
+
+/** 표 안에서 쓰는 짧은 형태. `3/10` */
+export function remainingShort(c: TaskCounts): string {
+  return c.valid === 0 ? '미정의' : `${c.remaining}/${c.valid}`
+}
+
+// ---------------------------------------------------------------- Agent 집계
+
+export type AgentCounts = {
+  running: number
+  total: number
+  collected: boolean
+}
+
+/** Main 1명 + 고유 하위 Agent. 같은 ID는 한 번만 센다. */
+export function countAgents(
+  snap: SessionSnapshot | undefined,
+  isMainRunning: boolean,
+): AgentCounts {
+  if (snap === undefined) return { running: 0, total: 1, collected: false }
+  const unique = new Map<string, AgentRecord>()
+  for (const a of snap.agents) unique.set(a.agentId, a)
+  let running = isMainRunning ? 1 : 0
+  for (const a of unique.values()) if (a.state === 'running') running += 1
+  return { running, total: 1 + unique.size, collected: snap.agentsCollected }
+}
+
+export function agentsText(c: AgentCounts): string {
+  return c.collected
+    ? `실행 ${c.running} / 전체 ${c.total}`
+    : 'Main 1 · 하위 미수집'
+}
+
+// ---------------------------------------------------------------- Token 집계
+
+export function sumTotals(t: UsageTotals): number {
+  return t.input + t.output + t.cacheRead + t.cacheWrite
+}
+
+export type UsageInput = {
+  eventId: string
+  agentId: string
+  at: number
+  /** 응답은 왔지만 사용량이 없으면 null. */
+  usage: UsageTotals | null
+}
+
+/** 요청별 원장에 한 번만 더한다. 같은 eventId가 다시 오면 아무것도 바꾸지 않는다. */
+export function applyUsage(
+  ledger: UsageLedger,
+  input: UsageInput,
+  keepSeen = 400,
+): UsageLedger {
+  if (ledger.seen.includes(input.eventId)) return ledger
+  const seen = [...ledger.seen, input.eventId].slice(-keepSeen)
+  if (input.usage === null) {
+    return { ...ledger, seen, missingSteps: ledger.missingSteps + 1 }
+  }
+  const u = input.usage
+  const base = ledger.totals ?? emptyTotals()
+  const totals: UsageTotals = {
+    input: base.input + u.input,
+    output: base.output + u.output,
+    cacheRead: base.cacheRead + u.cacheRead,
+    cacheWrite: base.cacheWrite + u.cacheWrite,
+  }
+  const prev = ledger.byAgent[input.agentId] ?? emptyTotals()
+  const byAgent = {
+    ...ledger.byAgent,
+    [input.agentId]: {
+      input: prev.input + u.input,
+      output: prev.output + u.output,
+      cacheRead: prev.cacheRead + u.cacheRead,
+      cacheWrite: prev.cacheWrite + u.cacheWrite,
+    },
+  }
+  const minute = String(Math.floor(input.at / 60_000))
+  const minutes = { ...ledger.minutes, [minute]: (ledger.minutes[minute] ?? 0) + sumTotals(u) }
+  const keys = Object.keys(minutes).sort()
+  for (const old of keys.slice(0, Math.max(0, keys.length - 180))) delete minutes[old]
+  return {
+    totals,
+    byAgent,
+    minutes,
+    seen,
+    observedSteps: ledger.observedSteps + 1,
+    missingSteps: ledger.missingSteps,
+    firstObservedAt: ledger.firstObservedAt ?? input.at,
+  }
+}
+
+export function formatTokens(n: number): string {
+  if (n < 1000) return String(n)
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}K`
+  return `${(n / 1_000_000).toFixed(1)}M`
+}
+
+/** `관측 124K` / `관측 124K · 일부 미수집` / `미수집`. 미수집은 0이 아니다. */
+export function usageText(ledger: UsageLedger | undefined): string {
+  if (ledger === undefined || ledger.totals === null) return '미수집'
+  const base = `관측 ${formatTokens(sumTotals(ledger.totals))}`
+  return ledger.missingSteps > 0 ? `${base} · 일부 미수집` : base
+}
+
+const BARS = '▁▂▃▄▅▆▇█'
+
+/** 분 단위 관측량 sparkline. 첫 관측 이전은 공백이다. 0으로 단정하지 않는다. */
+export function sparkline(
+  ledger: UsageLedger | undefined,
+  now: number,
+  width = 15,
+): string {
+  if (ledger === undefined || ledger.firstObservedAt === null) return ''
+  const nowMin = Math.floor(now / 60_000)
+  const firstMin = Math.floor(ledger.firstObservedAt / 60_000)
+  const values: (number | null)[] = []
+  for (let m = nowMin - width + 1; m <= nowMin; m += 1) {
+    values.push(m < firstMin ? null : (ledger.minutes[String(m)] ?? 0))
+  }
+  const max = Math.max(1, ...values.map(v => v ?? 0))
+  return values
+    .map(v => {
+      if (v === null) return ' '
+      if (v === 0) return BARS[0] as string
+      return BARS[Math.min(BARS.length - 1, Math.ceil((v / max) * (BARS.length - 1)))] as string
+    })
+    .join('')
+}
+
+// ------------------------------------------------------------- 상태·연결 판단
+
+export function effectiveConnectivity(
+  snap: SessionSnapshot | undefined,
+  now: number,
+): Connectivity {
+  if (snap === undefined) return 'unknown'
+  if (snap.connectivity === 'disconnected') return 'disconnected'
+  if (snap.heartbeatAt === null) return 'unknown'
+  return now - snap.heartbeatAt > STALE_MS ? 'stale' : 'connected'
+}
+
+export type RunView = {
+  run: RunDefinition
+  job: JobDefinition
+  snap: SessionSnapshot | undefined
+  /** 현재 이 실행 소속의 미해결 질문. */
+  pending: Question[]
+  runState: RunState
+  connectivity: Connectivity
+  tasks: TaskItem[]
+  counts: TaskCounts
+  agents: AgentCounts
+  /** 답변 대기 중인 가장 오래된 질문의 시작 시각. 없으면 null. */
+  oldestPendingAt: number | null
+  updatedAt: number
+}
+
+/** 실행 대표 세션: 가장 최근에 갱신한 세션 하나. */
+export function representativeSession(
+  runId: string,
+  sessions: readonly SessionSnapshot[],
+): SessionSnapshot | undefined {
+  let best: SessionSnapshot | undefined
+  for (const s of sessions) {
+    if (s.runId !== runId) continue
+    if (best === undefined || s.updatedAt > best.updatedAt) best = s
+  }
+  return best
+}
+
+export function viewOfRun(
+  run: RunDefinition,
+  records: Records,
+  now: number,
+): RunView {
+  const snap = representativeSession(run.runId, records.sessions)
+  const pending = records.questions
+    .filter(q => q.runId === run.runId && q.status === 'pending')
+    .sort((a, b) => a.createdAt - b.createdAt)
+  const connectivity = effectiveConnectivity(snap, now)
+  const tasks = snap?.tasks ?? run.definitionSnapshot.tasks
+  let runState: RunState = snap?.runState ?? 'queued'
+  // 질문이 남아 있으면 세션이 아직 끝나지 않았다는 뜻이다. 완료로 보이지 않게 한다.
+  if (pending.length > 0 && runState !== 'failed' && runState !== 'cancelled') {
+    runState = 'waiting_input'
+  }
+  return {
+    run,
+    job: run.definitionSnapshot,
+    snap,
+    pending,
+    runState,
+    connectivity,
+    tasks,
+    counts: countTasks(tasks),
+    agents: countAgents(snap, runState === 'running'),
+    oldestPendingAt: pending[0]?.createdAt ?? null,
+    updatedAt: snap?.updatedAt ?? run.createdAt,
+  }
+}
+
+/** 작업별 최신 실행. 과거 실행은 이력에서 본다. */
+export function latestRuns(records: Records, now: number): RunView[] {
+  const latest = new Map<string, RunDefinition>()
+  for (const r of records.runs) {
+    const cur = latest.get(r.jobId)
+    if (cur === undefined || r.createdAt > cur.createdAt) latest.set(r.jobId, r)
+  }
+  return [...latest.values()].map(r => viewOfRun(r, records, now))
+}
+
+/** 값이 작을수록 위. 미해결 답변 → 오류 → 연결 지연 → 실행 중 → 대기 → 완료. */
+export function rank(v: RunView): number {
+  if (v.pending.length > 0) return 0
+  if (v.runState === 'failed') return 1
+  const isLive = v.runState !== 'completed' && v.runState !== 'cancelled'
+  if (isLive && (v.connectivity === 'stale' || v.connectivity === 'disconnected')) return 2
+  if (v.runState === 'running') return 3
+  if (v.runState === 'queued' || v.runState === 'paused') return 4
+  if (v.runState === 'completed') return 5
+  return 6
+}
+
+export function sortRuns(list: readonly RunView[]): RunView[] {
+  return [...list].sort((a, b) => {
+    const ra = rank(a)
+    const rb = rank(b)
+    if (ra !== rb) return ra - rb
+    if (ra === 0) return (a.oldestPendingAt ?? 0) - (b.oldestPendingAt ?? 0)
+    return b.updatedAt - a.updatedAt
+  })
+}
+
+export type StatusBadge = { mark: string; label: string; key: string }
+
+/** 색이 없어도 구분되는 텍스트 표식. */
+export function badgeOf(v: RunView): StatusBadge {
+  if (v.pending.length > 0) return { mark: '!', label: '답변', key: 'answer' }
+  switch (v.runState) {
+    case 'failed':
+      return { mark: 'x', label: '오류', key: 'failed' }
+    case 'completed':
+      return { mark: '✓', label: '완료', key: 'done' }
+    case 'cancelled':
+      return { mark: '-', label: '취소', key: 'cancelled' }
+    case 'queued':
+      return { mark: '.', label: '대기', key: 'queued' }
+    case 'paused':
+      return { mark: '=', label: '쉼', key: 'paused' }
+    default:
+      break
+  }
+  if (v.connectivity === 'stale') return { mark: '?', label: '지연', key: 'stale' }
+  if (v.connectivity === 'disconnected') return { mark: '?', label: '끊김', key: 'stale' }
+  return { mark: '>', label: '실행', key: 'running' }
+}
+
+export const STATUS_FILTERS: readonly { value: string; label: string }[] = [
+  { value: 'all', label: '전체 상태' },
+  { value: 'answer', label: '답변 필요' },
+  { value: 'running', label: '실행 중' },
+  { value: 'stale', label: '연결 지연·끊김' },
+  { value: 'paused', label: '쉼·대기' },
+  { value: 'done', label: '완료' },
+]
+
+export function matchesFilter(
+  v: RunView,
+  opts: {
+    statusFilter: string
+    search: string
+    includeDone: boolean
+    includeArchived: boolean
+    archivedJobIds: readonly string[]
+  },
+): boolean {
+  const badge = badgeOf(v)
+  if (!opts.includeArchived && opts.archivedJobIds.includes(v.job.jobId)) return false
+  if (!opts.includeDone && (badge.key === 'done' || badge.key === 'cancelled')) {
+    // 완료된 것도 사용자가 완료 필터를 직접 골랐다면 보여준다.
+    if (opts.statusFilter !== 'done') return false
+  }
+  if (opts.statusFilter !== 'all') {
+    const f = opts.statusFilter
+    const ok =
+      f === badge.key ||
+      (f === 'paused' && (badge.key === 'queued' || badge.key === 'paused'))
+    if (!ok) return false
+  }
+  const q = opts.search.trim().toLowerCase()
+  if (q === '') return true
+  return (
+    v.job.title.toLowerCase().includes(q) ||
+    v.job.home.toLowerCase().includes(q) ||
+    v.job.environmentId.toLowerCase().includes(q)
+  )
+}
+
+export type Totals = {
+  jobs: number
+  liveRuns: number
+  answerRuns: number
+  questions: number
+  tasksRemaining: number
+  tasksValid: number
+  agentsRunning: number
+  agentsTotal: number
+  tokens: number | null
+  tokensPartial: boolean
+}
+
+export function summarize(views: readonly RunView[]): Totals {
+  const t: Totals = {
+    jobs: views.length,
+    liveRuns: 0,
+    answerRuns: 0,
+    questions: 0,
+    tasksRemaining: 0,
+    tasksValid: 0,
+    agentsRunning: 0,
+    agentsTotal: 0,
+    tokens: null,
+    tokensPartial: false,
+  }
+  for (const v of views) {
+    if (v.runState === 'running' || v.runState === 'waiting_input') t.liveRuns += 1
+    if (v.pending.length > 0) {
+      t.answerRuns += 1
+      t.questions += v.pending.length
+    }
+    t.tasksRemaining += v.counts.remaining
+    t.tasksValid += v.counts.valid
+    t.agentsRunning += v.agents.running
+    t.agentsTotal += v.agents.total
+    const led = v.snap?.usage
+    if (led === undefined || led.totals === null) {
+      t.tokensPartial = true
+    } else {
+      t.tokens = (t.tokens ?? 0) + sumTotals(led.totals)
+      if (led.missingSteps > 0) t.tokensPartial = true
+    }
+  }
+  return t
+}
+
+// ---------------------------------------------------------- 실행 완료 판단
+
+/**
+ * 실행을 완료로 확정해도 되는가. turn.complete 한 번으로는 완료가 아니다.
+ * 유효 Task가 있고 모두 끝났으며, 미해결 질문이 없을 때만 true.
+ */
+export function canComplete(tasks: readonly TaskItem[], pendingQuestions: number): boolean {
+  const c = countTasks(tasks)
+  return c.valid > 0 && c.remaining === 0 && pendingQuestions === 0
+}
+
+// ---------------------------------------------------------- 질문·확인
+
+/** 아직 확인하지 않은 질문(새 ID 또는 내용이 바뀐 revision)만 재알림 대상이다. */
+export function unacknowledged(
+  questions: readonly Question[],
+  acknowledged: Readonly<Record<string, number>>,
+): Question[] {
+  return questions.filter(
+    q => q.status === 'pending' && (acknowledged[q.questionId] ?? 0) < q.revision,
+  )
+}
+
+export function formatWait(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `대기 ${s}초`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `대기 ${m}분`
+  return `대기 ${Math.floor(m / 60)}시간 ${m % 60}분`
+}
+
+// ---------------------------------------------------------- 문자열 폭 맞춤
+
+function charWidth(code: number): number {
+  if (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6)
+  ) {
+    return 2
+  }
+  return 1
+}
+
+/** 터미널 칸 수. 한글·한자는 2칸. */
+export function displayWidth(s: string): number {
+  let w = 0
+  for (const ch of s) w += charWidth(ch.codePointAt(0) ?? 0)
+  return w
+}
+
+export function clip(s: string, width: number): string {
+  if (displayWidth(s) <= width) return s
+  let out = ''
+  let w = 0
+  for (const ch of s) {
+    const cw = charWidth(ch.codePointAt(0) ?? 0)
+    if (w + cw > width - 1) break
+    out += ch
+    w += cw
+  }
+  return `${out}…`
+}
+
+export function pad(s: string, width: number): string {
+  const c = clip(s, width)
+  return c + ' '.repeat(Math.max(0, width - displayWidth(c)))
+}
+
+/** `/home/a/project/temp` -> `…/project/temp`. 전체 경로는 상세에서 본다. */
+export function shortHome(home: string, keep = 2): string {
+  const parts = home.split(/[\\/]+/).filter(p => p !== '')
+  if (parts.length <= keep) return home
+  return `…/${parts.slice(-keep).join('/')}`
+}
+
+// ---------------------------------------------------------- 같은 Home 충돌
+
+/** 같은 Home에서 아직 끝나지 않은 다른 실행을 찾는다. 쓰기 작업 동시 시작을 막는 데 쓴다. */
+export function homeConflicts(
+  records: Records,
+  home: string,
+  environmentId: string,
+  exceptRunId: string | null,
+  now: number,
+): RunView[] {
+  const norm = (p: string): string => p.replace(/[\\/]+$/, '').toLowerCase()
+  return records.runs
+    .filter(r => r.runId !== exceptRunId)
+    .map(r => viewOfRun(r, records, now))
+    .filter(
+      v =>
+        norm(v.job.home) === norm(home) &&
+        v.job.environmentId === environmentId &&
+        v.runState !== 'completed' &&
+        v.runState !== 'cancelled' &&
+        v.runState !== 'failed' &&
+        v.connectivity !== 'disconnected' &&
+        v.connectivity !== 'unknown',
+    )
+}
+
+/** 빠른 비암호화 해시(FNV-1a, 32비트). 원본 식별자용이며 보안용이 아니다. */
+export function fnv(text: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return h.toString(16).padStart(8, '0')
+}

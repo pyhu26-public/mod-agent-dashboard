@@ -1,0 +1,380 @@
+// 설계안 18장 검증 시나리오 중 순수 계산으로 확인할 수 있는 것들.
+import { expect, test } from 'claude-code/testing'
+
+import type {
+  JobDefinition,
+  Question,
+  Records,
+  RunDefinition,
+  SessionSnapshot,
+  TaskItem,
+} from '../types'
+import {
+  STALE_MS,
+  applyUsage,
+  badgeOf,
+  canComplete,
+  clip,
+  countAgents,
+  countTasks,
+  displayWidth,
+  effectiveConnectivity,
+  emptyLedger,
+  formatWait,
+  homeConflicts,
+  latestRuns,
+  matchesFilter,
+  pad,
+  remainingText,
+  sortRuns,
+  sparkline,
+  summarize,
+  unacknowledged,
+  usageText,
+} from '../src/domain'
+import {
+  applyDiff,
+  buildJob,
+  diffTasks,
+  hasDiff,
+  parseArgs,
+  parseTemplate,
+  pickCanvasNode,
+  validateHome,
+} from '../src/importer'
+
+const NOW = 1_000_000_000_000
+
+const task = (id: string, state: TaskItem['state'] = 'pending', title = `작업 ${id}`): TaskItem => ({
+  taskId: id,
+  sourceTaskId: id,
+  title,
+  state,
+  assigneeAgentId: null,
+  approvalRequired: false,
+  evidenceRefs: [],
+})
+
+const job = (id: string, tasks: TaskItem[], home = '/home/u/p'): JobDefinition => ({
+  schemaVersion: 1,
+  jobId: id,
+  title: `작업 ${id}`,
+  sourceRef: { kind: 'markdown', path: `/x/${id}.md` },
+  sourceRevision: 'r',
+  home,
+  homeError: null,
+  environmentId: 'wsl',
+  prompt: '',
+  refs: [],
+  tasks,
+  warnings: [],
+  importedAt: NOW,
+})
+
+const run = (j: JobDefinition, runId = `r-${j.jobId}`, createdAt = NOW): RunDefinition => ({
+  schemaVersion: 1,
+  runId,
+  jobId: j.jobId,
+  definitionSnapshot: j,
+  createdAt,
+  ownerSessionId: 's1',
+  terminalRef: { cwd: j.home, surface: 'terminal' },
+})
+
+const snap = (r: RunDefinition, patch: Partial<SessionSnapshot> = {}): SessionSnapshot => ({
+  schemaVersion: 1,
+  runId: r.runId,
+  sessionId: `s-${r.runId}`,
+  collectorEpoch: NOW,
+  sequence: 1,
+  runState: 'running',
+  connectivity: 'connected',
+  tasks: r.definitionSnapshot.tasks,
+  agents: [],
+  agentsCollected: false,
+  usage: emptyLedger(),
+  contextPercent: null,
+  updatedAt: NOW,
+  heartbeatAt: NOW,
+  cwd: r.definitionSnapshot.home,
+  events: [],
+  ...patch,
+})
+
+const question = (q: Partial<Question> & { runId: string }): Question => ({
+  questionId: 'q1',
+  revision: 1,
+  sessionId: 's',
+  kind: 'ask',
+  text: '계속할까요?',
+  options: [],
+  sourceCallId: 'q1',
+  status: 'pending',
+  createdAt: NOW,
+  resolvedAt: null,
+  ...q,
+})
+
+const records = (p: Partial<Records>): Records => ({
+  jobs: [],
+  runs: [],
+  sessions: [],
+  questions: [],
+  builtAt: NOW,
+  skipped: 0,
+  keyCount: 0,
+  ...p,
+})
+
+test('T01 템플릿에서 타이틀·Home·Task를 정확히 읽는다', () => {
+  const md = [
+    '# Agent Task Template',
+    '## Title',
+    '통합 테스트 자동화',
+    '## Home path',
+    '/home/pyhu26/project/temp',
+    '## Prompt',
+    '테스트 기획서를 먼저 작성한다.',
+    '```md',
+    '- [ ] [T99] 코드 블록 안 체크박스',
+    '```',
+    '## Ref',
+    '- /absolute/path/to/WBS.xlsx',
+    '## Task',
+    '- [ ] [T01] 테스트 기획서 작성',
+    '- [x] [T02] 검수 완료',
+    '- [-] [T03] 취소한 일',
+    '- [ ] ID 없는 일',
+  ].join('\n')
+  const p = parseTemplate(md)
+  expect(p.title).toBe('통합 테스트 자동화')
+  expect(p.home).toBe('/home/pyhu26/project/temp')
+  expect(p.refs).toEqual(['/absolute/path/to/WBS.xlsx'])
+  // Prompt 안의 코드 블록 체크박스는 Task가 아니다.
+  expect(p.tasks.map(t => t.taskId)).toEqual(['T01', 'T02', 'T03', 'auto-01'])
+  expect(p.tasks.map(t => t.state)).toEqual(['pending', 'completed', 'cancelled', 'pending'])
+  expect(p.tasks[3]?.sourceTaskId).toBe(null)
+})
+
+test('T02 Task 10개 중 7개 완료는 "잔여 3/10 · 완료 7"', () => {
+  const tasks = Array.from({ length: 10 }, (_, i) => task(`T${i}`, i < 7 ? 'completed' : 'pending'))
+  const c = countTasks(tasks)
+  expect(remainingText(c)).toBe('잔여 3/10 · 완료 7')
+  expect(c.remaining).toBe(3)
+})
+
+test('취소한 Task는 분모에서 빼고 개수만 남긴다. 유효 Task가 0개면 완료율을 계산하지 않는다', () => {
+  const c = countTasks([task('a', 'completed'), task('b', 'cancelled'), task('c', 'blocked')])
+  expect(c).toEqual({ valid: 2, remaining: 1, done: 1, cancelled: 1 })
+  expect(remainingText(countTasks([]))).toBe('Task 미정의')
+  expect(remainingText(countTasks([task('x', 'cancelled')]))).toBe('Task 미정의')
+})
+
+test('Home 검증: 불명확한 절대경로와 환경이 다른 경로는 오류', () => {
+  expect(validateHome('/home/pyhu26/project/temp', 'wsl')).toBe(null)
+  expect(validateHome('home\\pyhu26\\project\\temp', 'wsl')).toBeTruthy()
+  expect(validateHome('C:\\work\\a', 'wsl')).toBeTruthy()
+  expect(validateHome('/home/a', 'windows')).toBeTruthy()
+  expect(validateHome('C:\\work\\a', 'windows')).toBe(null)
+  expect(validateHome('/home/a/../b', 'linux')).toBeTruthy()
+  expect(validateHome('', 'linux')).toBeTruthy()
+})
+
+test('Canvas는 지정한 노드 하나만 읽는다', () => {
+  const json = JSON.stringify({
+    nodes: [
+      { id: 'a', type: 'text', text: '## Title\nA' },
+      { id: 'b', type: 'file', file: 'x.md' },
+    ],
+  })
+  expect(pickCanvasNode(json, 'a')).toEqual({ kind: 'text', text: '## Title\nA' })
+  expect(pickCanvasNode(json, 'b')).toEqual({ kind: 'file', file: 'x.md' })
+  expect(pickCanvasNode(json, 'zz').kind).toBe('error')
+  expect(pickCanvasNode('{', 'a').kind).toBe('error')
+})
+
+test('T10 같은 요청의 사용량은 한 번만 합산한다', () => {
+  const u = { input: 100, output: 20, cacheRead: 300, cacheWrite: 0 }
+  let l = emptyLedger()
+  l = applyUsage(l, { eventId: 'e1', agentId: 'main', at: NOW, usage: u })
+  const again = applyUsage(l, { eventId: 'e1', agentId: 'main', at: NOW, usage: u })
+  expect(again).toBe(l)
+  l = applyUsage(l, { eventId: 'e2', agentId: 'sub', at: NOW, usage: u })
+  expect(l.totals).toEqual({ input: 200, output: 40, cacheRead: 600, cacheWrite: 0 })
+  expect(l.byAgent.sub?.input).toBe(100)
+  expect(l.observedSteps).toBe(2)
+})
+
+test('T11 미수집과 실제 0을 구분하고 부분 합계를 표시한다', () => {
+  expect(usageText(emptyLedger())).toBe('미수집')
+  const zero = applyUsage(emptyLedger(), {
+    eventId: 'z',
+    agentId: 'main',
+    at: NOW,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  })
+  expect(usageText(zero)).toBe('관측 0')
+  const partial = applyUsage(zero, { eventId: 'm', agentId: 'main', at: NOW, usage: null })
+  expect(partial.missingSteps).toBe(1)
+  expect(usageText(partial)).toBe('관측 0 · 일부 미수집')
+})
+
+test('sparkline은 첫 관측 이전을 공백으로 둔다', () => {
+  const l = applyUsage(emptyLedger(), {
+    eventId: 'a',
+    agentId: 'main',
+    at: NOW,
+    usage: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 },
+  })
+  const s = sparkline(l, NOW, 5)
+  expect(s.length).toBe(5)
+  expect(s.slice(0, 4)).toBe('    ')
+  expect(s.slice(4)).not.toBe(' ')
+  expect(sparkline(emptyLedger(), NOW)).toBe('')
+})
+
+test('T09 Agent는 고유 ID로만 센다. 하위를 못 읽었으면 미수집', () => {
+  const j = job('a', [task('T1')])
+  const r = run(j)
+  const ag = (id: string, state: 'running' | 'idle') => ({
+    agentId: id,
+    parentAgentId: null,
+    role: 'Tester',
+    description: '',
+    state,
+    startedAt: NOW,
+    finishedAt: null,
+  })
+  const s = snap(r, { agents: [ag('x', 'running'), ag('x', 'running'), ag('y', 'idle')], agentsCollected: true })
+  expect(countAgents(s, true)).toEqual({ running: 2, total: 3, collected: true })
+  expect(countAgents(snap(r), true).collected).toBe(false)
+})
+
+test('T12 응답 종료만으로 실행을 완료로 보지 않는다', () => {
+  expect(canComplete([task('a', 'completed'), task('b', 'pending')], 0)).toBe(false)
+  expect(canComplete([task('a', 'completed')], 1)).toBe(false)
+  expect(canComplete([], 0)).toBe(false)
+  expect(canComplete([task('a', 'completed'), task('b', 'cancelled')], 0)).toBe(true)
+})
+
+test('T13 heartbeat가 끊기면 완료가 아니라 stale', () => {
+  const r = run(job('a', [task('T1')]))
+  const s = snap(r, { heartbeatAt: NOW })
+  expect(effectiveConnectivity(s, NOW + STALE_MS - 1)).toBe('connected')
+  expect(effectiveConnectivity(s, NOW + STALE_MS + 1)).toBe('stale')
+  expect(effectiveConnectivity(snap(r, { heartbeatAt: null }), NOW)).toBe('unknown')
+  expect(effectiveConnectivity(snap(r, { connectivity: 'disconnected' }), NOW)).toBe('disconnected')
+  expect(effectiveConnectivity(undefined, NOW)).toBe('unknown')
+  const rec = records({ jobs: [r.definitionSnapshot], runs: [r], sessions: [s] })
+  const v = latestRuns(rec, NOW + STALE_MS + 1)[0]
+  expect(v?.runState).toBe('running')
+  expect(badgeOf(v!).label).toBe('지연')
+})
+
+test('T05·T07 확인은 질문을 해결로 바꾸지 않고, 새 revision만 다시 알린다', () => {
+  const q = question({ runId: 'r' })
+  expect(unacknowledged([q], {})).toHaveLength(1)
+  expect(unacknowledged([q], { q1: 1 })).toHaveLength(0)
+  // 내용이 바뀐 새 revision은 다시 알림 대상.
+  expect(unacknowledged([{ ...q, revision: 2 }], { q1: 1 })).toHaveLength(1)
+  // 해결된 질문은 알림 대상이 아니다.
+  expect(unacknowledged([{ ...q, status: 'resolved' }], {})).toHaveLength(0)
+})
+
+test('답변이 남은 실행은 완료로 보이지 않고, 정렬은 미해결 답변이 맨 위', () => {
+  const ja = job('a', [task('T1', 'completed')])
+  const jb = job('b', [task('T1')])
+  const jc = job('c', [task('T1')])
+  const [ra, rb, rc] = [run(ja), run(jb), run(jc)] as [RunDefinition, RunDefinition, RunDefinition]
+  const rec = records({
+    jobs: [ja, jb, jc],
+    runs: [ra, rb, rc],
+    sessions: [snap(ra, { runState: 'completed' }), snap(rb), snap(rc, { updatedAt: NOW + 5 })],
+    questions: [question({ runId: ra.runId, questionId: 'qa' })],
+  })
+  const views = latestRuns(rec, NOW)
+  const a = views.find(v => v.job.jobId === 'a')!
+  expect(a.runState).toBe('waiting_input')
+  expect(badgeOf(a).mark).toBe('!')
+  expect(sortRuns(views).map(v => v.job.jobId)).toEqual(['a', 'c', 'b'])
+  const t = summarize(views)
+  expect(t.questions).toBe(1)
+  expect(t.answerRuns).toBe(1)
+  expect(t.jobs).toBe(3)
+})
+
+test('기본 목록은 완료를 숨기고, 필터·검색·보관이 동작한다', () => {
+  const ja = job('a', [task('T1', 'completed')])
+  const jb = job('b', [task('T1')], '/home/u/docs')
+  const [ra, rb] = [run(ja), run(jb)] as [RunDefinition, RunDefinition]
+  const rec = records({
+    jobs: [ja, jb],
+    runs: [ra, rb],
+    sessions: [snap(ra, { runState: 'completed' }), snap(rb)],
+  })
+  const views = latestRuns(rec, NOW)
+  const base = { statusFilter: 'all', search: '', includeDone: false, includeArchived: false, archivedJobIds: [] as string[] }
+  expect(views.filter(v => matchesFilter(v, base)).map(v => v.job.jobId)).toEqual(['b'])
+  expect(views.filter(v => matchesFilter(v, { ...base, includeDone: true }))).toHaveLength(2)
+  expect(views.filter(v => matchesFilter(v, { ...base, search: 'docs' }))).toHaveLength(1)
+  expect(views.filter(v => matchesFilter(v, { ...base, archivedJobIds: ['b'] }))).toHaveLength(0)
+})
+
+test('T17 원본 변경: 순서 이동은 차이가 아니고, 반영해도 완료 체크는 보존된다', () => {
+  const old = [task('T1', 'completed'), task('T2'), task('T3')]
+  const reordered = [task('T3'), task('T1', 'completed'), task('T2')]
+  expect(hasDiff(diffTasks(old, reordered))).toBe(false)
+  const changed = [task('T1'), task('T2', 'pending', '바뀐 제목'), task('T4')]
+  const d = diffTasks(old, changed)
+  expect(d.added.map(t => t.taskId)).toEqual(['T4'])
+  expect(d.removed.map(t => t.taskId)).toEqual(['T3'])
+  expect(d.retitled).toHaveLength(1)
+  const merged = applyDiff(old, changed)
+  expect(merged.find(t => t.taskId === 'T1')?.state).toBe('completed')
+  expect(merged.find(t => t.taskId === 'T2')?.title).toBe('바뀐 제목')
+})
+
+test('buildJob: 같은 원본은 같은 jobId, Home 오류는 표시만 한다', () => {
+  const parsed = parseTemplate('## Title\nA\n## Home path\nhome\\x\n## Task\n- [ ] 할 일')
+  const a = buildJob({ parsed, titleOverride: null, ref: { kind: 'markdown', path: '/a.md' }, revisionText: 'x', environmentId: 'wsl', now: NOW })
+  const b = buildJob({ parsed, titleOverride: '다른 이름', ref: { kind: 'markdown', path: '/a.md' }, revisionText: 'x', environmentId: 'wsl', now: NOW })
+  expect(a.jobId).toBe(b.jobId)
+  expect(b.title).toBe('다른 이름')
+  expect(a.homeError).toBeTruthy()
+})
+
+test('T16 같은 Home에서 진행 중인 다른 실행을 찾는다', () => {
+  const ja = job('a', [task('T1')], '/home/u/p/')
+  const jb = job('b', [task('T1')], '/home/u/p')
+  const jc = job('c', [task('T1')], '/home/u/other')
+  const [ra, rb, rc] = [run(ja), run(jb), run(jc)] as [RunDefinition, RunDefinition, RunDefinition]
+  const rec = records({
+    jobs: [ja, jb, jc],
+    runs: [ra, rb, rc],
+    sessions: [snap(ra), snap(rb, { runState: 'completed' }), snap(rc)],
+  })
+  expect(homeConflicts(rec, '/home/u/p', 'wsl', null, NOW).map(v => v.job.jobId)).toEqual(['a'])
+  // 자기 자신(이어가기)은 충돌이 아니다.
+  expect(homeConflicts(rec, '/home/u/p', 'wsl', ra.runId, NOW)).toHaveLength(0)
+  // 환경이 다르면 같은 경로여도 다른 곳이다.
+  expect(homeConflicts(rec, '/home/u/p', 'windows', null, NOW)).toHaveLength(0)
+})
+
+test('폭 계산: 한글은 2칸, 자르기·채우기가 칸 수를 지킨다', () => {
+  expect(displayWidth('가a')).toBe(3)
+  expect(displayWidth(clip('통합 테스트 자동화', 8))).toBeLessThanOrEqual(8)
+  expect(displayWidth(pad('가', 6))).toBe(6)
+  expect(clip('abc', 10)).toBe('abc')
+})
+
+test('대기 시간 표시', () => {
+  expect(formatWait(12 * 60_000)).toBe('대기 12분')
+  expect(formatWait(30_000)).toBe('대기 30초')
+  expect(formatWait(3_700_000)).toBe('대기 1시간 1분')
+})
+
+test('명령 인자: 따옴표 묶음과 플래그', () => {
+  const a = parseArgs('/a/b.md node1 --title "통합 테스트" --update')
+  expect(a.pos).toEqual(['/a/b.md', 'node1'])
+  expect(a.flags).toEqual({ title: '통합 테스트', update: true })
+})
