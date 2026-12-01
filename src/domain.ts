@@ -284,6 +284,30 @@ export function viewOfRun(
   }
 }
 
+/**
+ * 같은 작업(run)에 더 늦게 시작한 다른 세션이 붙어 있으면, 옛 세션이 남긴 미해결 질문은
+ * 이어받으면서 사라진 것으로 보고 `dismissed`(중단)로 바꿔 돌려준다.
+ * 저장소는 건드리지 않고 읽은 값만 바꾼다. 질문 주인 세션이 가장 늦게 시작했다면 그대로 둔다.
+ */
+export function supersedeQuestions(rec: Records): Records {
+  const epochOf = new Map<string, number>()
+  const newest = new Map<string, SessionSnapshot>()
+  for (const s of rec.sessions) {
+    epochOf.set(`${s.runId}:${s.sessionId}`, s.collectorEpoch)
+    const cur = newest.get(s.runId)
+    if (cur === undefined || s.collectorEpoch > cur.collectorEpoch) newest.set(s.runId, s)
+  }
+  rec.questions = rec.questions.map(q => {
+    if (q.status !== 'pending') return q
+    const latest = newest.get(q.runId)
+    if (latest === undefined || latest.sessionId === q.sessionId) return q
+    const ownerEpoch = epochOf.get(`${q.runId}:${q.sessionId}`) ?? q.createdAt
+    if (latest.collectorEpoch <= ownerEpoch) return q
+    return { ...q, status: 'dismissed' as const, resolvedAt: latest.collectorEpoch }
+  })
+  return rec
+}
+
 /** 작업별 최신 실행. 과거 실행은 이력에서 본다. */
 export function latestRuns(records: Records, now: number): RunView[] {
   const latest = new Map<string, RunDefinition>()

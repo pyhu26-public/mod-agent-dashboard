@@ -34,11 +34,15 @@ const PANE = {
   },
 } as const
 
+/** 테스트가 세션이 바뀐 것처럼 보이게 하려고 바꾸는 값. world()를 부를 때마다 처음 값으로 돌아간다. */
+let SESSION_ID = 'sess-0001-aaaa'
+
 function world(on: On, template = TEMPLATE, seed: Record<string, unknown> = {}) {
+  SESSION_ID = 'sess-0001-aaaa'
   const clock = mock.clock(on, { now: NOW })
   mock.store(on, seed)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'sess-0001-aaaa' }))
+  on('session.id', () => ({ value: SESSION_ID }))
   on('session.version', () => ({ value: { version: '2.1.332', base: '2.1.332', builtAt: '' } }))
   on('session.machine', () => ({
     value: { sysname: 'Linux', release: '6.6.0-microsoft-standard-WSL2', machine: 'x86_64', packageManagers: [], runtimes: [] },
@@ -186,6 +190,51 @@ test('연결을 끊고 다시 연결하면 새 실행이 된다', async ($, on) 
   // 연결을 끊으면 끝난 것이 아니므로 다시 연결하면 같은 Home 충돌이 아닌 새 실행이 된다.
   const again = await run('adash-link', jobId)
   expect(again.text).toContain('연결했습니다')
+})
+
+test('이어받으면 이전 세션이 남긴 질문은 중단 처리되고 답변 필요에서 빠진다', async ($, on) => {
+  const run = runner($)
+  const clock = world(on)
+  let release = (): void => {}
+  const gate = new Promise<void>(r => {
+    release = r
+  })
+  on('tool.call', async () => {
+    await gate
+    return { result: {} }
+  })
+  await $.session.start(START)
+  const jobId = jobIdOf((await run('adash-import', '/t/a.md')).text)
+  await run('adash-link', jobId)
+
+  // 첫 세션이 질문을 던진 채 끊긴다. 그 질문은 저장소에 미해결로 남는다.
+  const asking = ($ as unknown as { tool: { call: (i: unknown) => Promise<unknown> } }).tool.call({
+    tool: 'AskUserQuestion',
+    questions: [{ question: '계속할까요?', header: '확인', multiSelect: false, options: [{ label: '예', description: '' }] }],
+  })
+  for (let i = 0; i < 40; i += 1) await Promise.resolve()
+  await clock.advance(400)
+  await run('adash-unlink')
+  await run('adash')
+  const before = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await before.find({ type: 'Text', text: /답변 \[1\/1\]/ })).toBeDefined()
+  await before.unmount()
+
+  // 다른 세션 ID로 다시 시작해 같은 작업을 이어받는다.
+  SESSION_ID = 'sess-0002-bbbb'
+  await clock.advance(60_000)
+  await $.session.start(START)
+  const out = await run('adash-link', `${jobId} --continue`)
+  expect(out.text).toContain('이어가기')
+  expect(out.text).toContain('미해결 질문 1건을 중단 처리')
+  await run('adash')
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await after.find({ type: 'Text', text: /답변 \[0\/0\]/ })).toBeDefined()
+  expect(await after.find({ type: 'Text', text: /\[! 답변\]/ })).toBeUndefined()
+  await after.unmount()
+
+  release()
+  await asking
 })
 
 /** 다른 터미널에서 이미 진행 중인 실행을 저장소에 미리 넣어 둔다. */

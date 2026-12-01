@@ -12,6 +12,7 @@ import type {
   SessionSnapshot,
   ViewerPrefs,
 } from '../types'
+import { supersedeQuestions } from './domain'
 
 type Store = Pick<EngineInterface, 'store'>
 
@@ -84,7 +85,8 @@ export async function loadRecords($: Store, now: number): Promise<Records> {
     }
     // viewer·link 키는 집계 대상이 아니다.
   }
-  return rec
+  // 다른 세션이 이어받은 작업의 옛 질문은 답변 필요로 세지 않는다. (읽을 때만 바꾼다)
+  return supersedeQuestions(rec)
 }
 
 export async function readJob($: Store, jobId: string): Promise<JobDefinition | undefined> {

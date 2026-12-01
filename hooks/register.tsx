@@ -323,6 +323,30 @@ async function attach($: $, run: RunDefinition, prior: SessionSnapshot | undefin
   startHeartbeat($)
 }
 
+/**
+ * 이어받기: 같은 실행에 이전 세션이 남긴 미해결 질문을 중단으로 바꾸고, 그 세션의 연결 표시를 지운다.
+ * 이어받기는 이전 세션이 연결 중이 아닐 때만 허용되므로(/adash-link --continue) 주인이 없는 기록만 고친다.
+ * 몇 건을 중단했는지 돌려준다.
+ */
+async function takeOver($: $, run: RunDefinition, now: number): Promise<number> {
+  let dismissed = 0
+  await queue.run(async () => {
+    for (const key of await $.store.keys()) {
+      if (key.startsWith(K.question(''))) {
+        const q = (await $.store.get(key)) as Question | undefined
+        if (q?.status === 'pending' && q.runId === run.runId && q.sessionId !== sessionId) {
+          await $.store.set(key, { ...q, status: 'dismissed', resolvedAt: now })
+          dismissed += 1
+        }
+      } else if (key.startsWith(K.link('')) && key !== K.link(sessionId)) {
+        const l = (await $.store.get(key)) as { runId?: string } | undefined
+        if (l?.runId === run.runId) await $.store.delete(key)
+      }
+    }
+  })
+  return dismissed
+}
+
 async function detach($: $, why: string): Promise<void> {
   if (link === null || snap === null) return
   const now = await $.clock.now()
@@ -908,6 +932,14 @@ export const register: Register = on => {
       await $.store.set(K.run(run.runId), run)
     }
     await attach($, run, prior)
+    let taken = 0
+    if (isContinue) {
+      taken = await takeOver($, run, now)
+      if (taken > 0) {
+        addEvent($, `이전 세션의 질문 ${taken}건을 중단하고 이어받음`, now)
+        schedulePersist($)
+      }
+    }
 
     // 모델에게 Task ID와 보고 방법을 알린다. 시작은 사용자의 지시를 기다리게 한다.
     try {
@@ -937,6 +969,7 @@ export const register: Register = on => {
     return {
       text:
         `연결했습니다: "${run.definitionSnapshot.title}" (실행 ${run.runId}${isContinue ? ', 이어가기' : ''}) · ${remainingText(countTasks(tasksOf()))}` +
+        (taken > 0 ? `\n이전 세션이 남긴 미해결 질문 ${taken}건을 중단 처리했습니다.` : '') +
         (job.homeError !== null ? `\nHome 오류: ${job.homeError}` : ''),
     }
   })

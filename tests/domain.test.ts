@@ -29,6 +29,7 @@ import {
   sortRuns,
   sparkline,
   summarize,
+  supersedeQuestions,
   taskGlyphs,
   unacknowledged,
   usageText,
@@ -379,6 +380,33 @@ test('Task 이모지: 완료·진행·대기·막힘만 그리고 취소는 뺀�
   ]
   expect(taskGlyphs(tasks, 10)).toEqual({ text: '✅✅🟩⬜🟥', more: 0 })
   expect(taskGlyphs(tasks, 3)).toEqual({ text: '✅✅🟩', more: 2 })
+})
+
+test('더 늦게 시작한 세션이 있으면 옛 세션의 미해결 질문은 중단으로 본다', () => {
+  const j = job('a', [task('T1')])
+  const r = run(j)
+  const old = snap(r, { sessionId: 's-old', collectorEpoch: NOW, updatedAt: NOW })
+  const next = snap(r, { sessionId: 's-new', collectorEpoch: NOW + 60_000, updatedAt: NOW + 61_000 })
+  const q = question({ runId: r.runId, sessionId: 's-old', createdAt: NOW + 1000 })
+  const out = supersedeQuestions(records({ runs: [r], sessions: [old, next], questions: [q] }))
+  expect(out.questions[0]?.status).toBe('dismissed')
+  // 화면 집계에서도 답변 필요가 아니다.
+  const v = latestRuns(out, NOW + 70_000)[0]
+  expect(v?.pending).toHaveLength(0)
+})
+
+test('질문 주인이 가장 늦은 세션이거나 세션이 하나뿐이면 질문은 그대로', () => {
+  const j = job('a', [task('T1')])
+  const r = run(j)
+  const owner = snap(r, { sessionId: 's-owner', collectorEpoch: NOW + 60_000 })
+  const older = snap(r, { sessionId: 's-older', collectorEpoch: NOW })
+  const q = question({ runId: r.runId, sessionId: 's-owner' })
+  expect(supersedeQuestions(records({ runs: [r], sessions: [owner, older], questions: [q] })).questions[0]?.status).toBe('pending')
+  expect(supersedeQuestions(records({ runs: [r], sessions: [owner], questions: [q] })).questions[0]?.status).toBe('pending')
+  // 다른 작업의 새 세션은 영향을 주지 않는다.
+  const other = run(job('b', [task('T1')]))
+  const otherNew = snap(other, { sessionId: 's-x', collectorEpoch: NOW + 99_000 })
+  expect(supersedeQuestions(records({ runs: [r, other], sessions: [owner, otherNew], questions: [q] })).questions[0]?.status).toBe('pending')
 })
 
 test('폭 계산: 이모지는 2칸', () => {
