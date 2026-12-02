@@ -499,6 +499,24 @@ function actions($: $, surfaceName: string): Actions {
     refresh: () => {
       void refresh($, true)
     },
+    toggleArchive: (jobId, title) => {
+      void (async () => {
+        const before = await read($, view)
+        const isOut = before.archivedJobIds.includes(jobId)
+        await update($, view, v => ({
+          ...v,
+          archivedJobIds: isOut ? v.archivedJobIds.filter(x => x !== jobId) : [...v.archivedJobIds, jobId],
+          // 보고 있던 상세가 빠진 작업이면 목록으로 돌아간다.
+          ...(!isOut && v.selectedRunId !== null && v.tab === 'detail' ? { tab: 'jobs' as const, selectedRunId: null } : {}),
+        }))
+        schedulePrefs($)
+        $.ui.toast(
+          isOut
+            ? `"${title}"을(를) 대시보드에 다시 넣었습니다.`
+            : `"${title}"을(를) 대시보드에서 뺐습니다. 기록은 남아 있고, 위의 [보관함] 버튼을 켜면 다시 보입니다.`,
+        )
+      })()
+    },
     toggleExpanded: id => {
       void update($, view, v => ({
         ...v,

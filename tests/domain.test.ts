@@ -481,6 +481,10 @@ test('한 줄 배치: 어떤 폭·제목·경로여도 한 줄이고 진행 표�
       if (columns >= 40) expect(displayWidth(line)).toBeLessThanOrEqual(avail)
       // 상태 기호는 항상 1칸이다.
       expect(displayWidth(c.symbol)).toBe(1)
+      // 진행 표시는 progW칸으로 채워 그 뒤 ✕ 버튼이 모든 행에서 같은 열에 온다.
+      expect(displayWidth(pad(progress, w.progW))).toBe(w.progW)
+      expect(displayWidth(progress)).toBeLessThanOrEqual(w.progW)
+      expect(w.progW).toBeLessThanOrEqual(w.progAvail)
     }
   }
 })

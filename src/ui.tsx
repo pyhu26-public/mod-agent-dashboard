@@ -44,6 +44,8 @@ export type Actions = {
   copy: (text: string, what: string) => void
   refresh: () => void
   toggleExpanded: (id: string) => void
+  /** 행의 ✕·↩ 버튼. 작업을 대시보드에서 빼거나(보관) 다시 넣는다. 작업 기록은 지우지 않는다. */
+  toggleArchive: (jobId: string, title: string) => void
 }
 
 export type DiagRow = { feature: string; status: '지원' | '미지원' | '미검증' | '미구현'; note: string }
@@ -233,6 +235,11 @@ function Pager(a: PaneArgs, total: number, size: number): RenderChildren {
 
 // ------------------------------------------------------------------ 작업별 현황
 
+/** 행 끝의 빼기·다시 넣기 버튼 기호(표시 폭 1칸). 앞 공백까지 2칸을 쓴다. */
+const REMOVE_MARK = '✕'
+const REMOVE_UNDO = '↩'
+const REMOVE_W = 2
+
 /** 행 테두리·안쪽 여백이 차지하는 칸 수. 행에 쓸 수 있는 폭 = 화면 폭 - ROW_FRAME. */
 const ROW_FRAME = 2
 
@@ -242,7 +249,7 @@ const ROW_FRAME = 2
  * 열 폭은 한 쪽의 모든 행이 같아서 진행 표시가 위아래로 같은 열에서 시작한다.
  * 칸이 모자라면 폴더, 진행 표시 순으로 줄인다. (rowLayout)
  */
-function JobRow(a: PaneArgs, v: RunView, w: RowLayout, hasFresh: boolean): RenderChildren {
+function JobRow(a: PaneArgs, v: RunView, w: RowLayout, hasFresh: boolean, isArchived: boolean): RenderChildren {
   const { Box, Button, Text } = a.els
   const c = rowCells(v)
   const st = symbolStyle(c.key)
@@ -252,15 +259,21 @@ function JobRow(a: PaneArgs, v: RunView, w: RowLayout, hasFresh: boolean): Rende
   const select = (): void =>
     a.act.setView(s => ({ ...s, selectedRunId: v.run.runId, tab: 'detail', page: 0 }))
 
+  // 보관한 작업(보관함을 보임으로 켠 때만 나온다)은 흐리게 그리고 ✕ 대신 ↩로 다시 넣는다.
   const body = (
-    <Button key={`row-${v.run.runId}`} plain onPress={select}>
-      <Text color={st.color} bold={st.bold} dimColor={st.dim} inverse={isPulsing}>
-        {c.symbol}
-      </Text>
-      <Text bold> {pad(c.label, w.numW)}</Text>
-      <Text dimColor> {pad(c.path, w.pathW)}</Text>
-      <Text> {progressText(c, w.progAvail)}</Text>
-    </Button>
+    <Box flexDirection="row">
+      <Button key={`row-${v.run.runId}`} plain onPress={select}>
+        <Text color={st.color} bold={st.bold} dimColor={st.dim || isArchived} inverse={isPulsing}>
+          {c.symbol}
+        </Text>
+        <Text bold dimColor={isArchived}> {pad(c.label, w.numW)}</Text>
+        <Text dimColor> {pad(c.path, w.pathW)}</Text>
+        <Text dimColor={isArchived}> {pad(progressText(c, w.progAvail), w.progW)}</Text>
+      </Button>
+      <Button key={`rm-${v.run.runId}`} plain onPress={() => a.act.toggleArchive(v.job.jobId, v.job.title)}>
+        <Text dimColor> {isArchived ? REMOVE_UNDO : REMOVE_MARK}</Text>
+      </Button>
+    </Box>
   )
 
   if (!isAnswer) {
@@ -294,7 +307,7 @@ function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
   const page = Math.min(v.page, Math.max(0, Math.ceil(filtered.length / size) - 1))
   const slice = filtered.slice(page * size, page * size + size)
   // 열 폭은 이 쪽의 행들이 함께 쓴다. 폭이 좁아도 한 줄이다: 폴더, 진행 표시 순으로 줄인다.
-  const w = rowLayout(slice.map(rowCells), a.columns - ROW_FRAME)
+  const w = rowLayout(slice.map(rowCells), a.columns - ROW_FRAME - REMOVE_W)
   const fresh = new Set(unacknowledged(a.records.questions, v.acknowledged).map(q => q.runId))
   return (
     <Box flexDirection="column">
@@ -305,7 +318,7 @@ function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
             : '조건에 맞는 작업이 없습니다. 필터를 바꿔 보세요.'}
         </Text>
       )}
-      {slice.map(r => JobRow(a, r, w, fresh.has(r.run.runId)))}
+      {slice.map(r => JobRow(a, r, w, fresh.has(r.run.runId), v.archivedJobIds.includes(r.job.jobId)))}
       {Pager(a, filtered.length, size)}
     </Box>
   )

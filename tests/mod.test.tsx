@@ -260,6 +260,43 @@ test('이어받으면 이전 세션이 남긴 질문은 중단 처리되고 답�
   await asking
 })
 
+test('행의 ✕를 누르면 대시보드에서 빠지고, 보관함을 켜면 ↩로 다시 넣을 수 있다 (기록은 지우지 않는다)', async ($, on) => {
+  const run = runner($)
+  world(on)
+  await $.session.start(START)
+  const jobId = jobIdOf((await run('adash-import', '/t/a.md')).text)
+  await run('adash-link', jobId)
+  await run('adash')
+
+  const first = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await first.find({ type: 'Text', text: /작업 \[1\]/ })).toBeDefined()
+  const rm = await first.find({ type: 'Button', text: /✕/ })
+  expect(rm).toBeDefined()
+  await first.press({ key: rm?.key as string })
+  await first.unmount()
+
+  // 빠진 작업은 목록과 맨 위 요약에서 사라진다.
+  const out = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await out.find({ type: 'Text', text: /작업 \[0\]/ })).toBeDefined()
+  expect(await out.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeUndefined()
+  // 기록은 그대로: 보관함을 켜면 다시 보이고, ✕ 대신 ↩가 나온다.
+  await out.press({ key: 'archived' })
+  await out.unmount()
+  const shown = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await shown.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
+  expect(await shown.find({ type: 'Button', text: /✕/ })).toBeUndefined()
+  const undo = await shown.find({ type: 'Button', text: /↩/ })
+  expect(undo).toBeDefined()
+  await shown.press({ key: undo?.key as string })
+  await shown.unmount()
+
+  // 다시 넣으면 보관함을 꺼도 계속 보인다.
+  const back = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await back.find({ type: 'Text', text: /작업 \[1\]/ })).toBeDefined()
+  expect(await back.find({ type: 'Button', text: /✕/ })).toBeDefined()
+  await back.unmount()
+})
+
 test('/adash-title: 제목을 바꾸면 작업 정의와 실행 기록이 함께 바뀌고 번호가 행에 나온다', async ($, on) => {
   const run = runner($)
   world(on)

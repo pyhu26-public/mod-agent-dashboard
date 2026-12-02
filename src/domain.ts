@@ -153,7 +153,8 @@ export function rowPrefixWidth(w: { numW: number; pathW: number }): number {
   return 1 + 1 + w.numW + 1 + w.pathW + 1
 }
 
-export type RowLayout = { numW: number; pathW: number; progAvail: number }
+/** progAvail은 진행 표시에 쓸 수 있는 최대 칸 수, progW는 그 쪽 행들이 실제로 쓰는 칸 수(뒤의 ✕ 버튼 열을 맞춘다). */
+export type RowLayout = { numW: number; pathW: number; progAvail: number; progW: number }
 
 const MIN_PATH = 4
 const MIN_PROGRESS = 6
@@ -171,11 +172,11 @@ export function rowLayout(cells: readonly RowCells[], avail: number, maxPath = 2
   const path = Math.min(maxPath, Math.max(1, longest(c => c.path)))
   const progress = cells.reduce((m, c) => Math.max(m, displayWidth(progressText(c, Number.POSITIVE_INFINITY))), 0)
   const free = Math.max(0, avail - 4) // 상태 기호 1칸 + 칸 사이 공백 3칸을 뺀 폭
-  if (label + path + progress <= free) return { numW: label, pathW: path, progAvail: free - label - path }
+  if (label + path + progress <= free) return { numW: label, pathW: path, progAvail: free - label - path, progW: progress }
   const pathW = Math.max(Math.min(path, MIN_PATH), free - label - progress)
   const progAvail = Math.max(MIN_PROGRESS, free - label - pathW)
   const numW = label + pathW + progAvail > free ? Math.max(2, free - pathW - progAvail) : label
-  return { numW, pathW, progAvail }
+  return { numW, pathW, progAvail, progW: Math.min(progAvail, progress) }
 }
 
 /** 한 줄 글자. 번호·경로는 표시 폭(한글 2칸) 기준으로 자르고 채운다. */
