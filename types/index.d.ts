@@ -50,6 +50,8 @@ export type JobDefinition = {
   tasks: TaskItem[]
   warnings: string[]
   importedAt: number
+  /** /adash-title로 바꾸기 전 제목들(오래된 것부터). 되돌리려면 이전 제목으로 다시 바꾼다. */
+  titleHistory?: { title: string; changedAt: number }[]
 }
 
 export type RunDefinition = {

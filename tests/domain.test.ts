@@ -15,6 +15,8 @@ import {
   STATUS_SYMBOLS,
   SYMBOL_SET,
   TASK_MARKS,
+  TASK_MARK_W,
+  TASK_SET,
   applyUsage,
   badgeOf,
   canComplete,
@@ -35,14 +37,15 @@ import {
   remainingText,
   rowCells,
   rowLine,
+  rowLayout,
   rowPrefixWidth,
-  rowWidths,
   sortRuns,
   sparkline,
   statusSymbol,
   summarize,
   supersedeQuestions,
   taskGlyphs,
+  turnActivityAfter,
   unacknowledged,
   usageText,
 } from '../src/domain'
@@ -381,7 +384,7 @@ test('폭 계산: 한글은 2칸, 자르기·채우기가 칸 수를 지킨다',
   expect(clip('abc', 10)).toBe('abc')
 })
 
-test('Task 이모지: 완료·진행·대기·막힘만 그리고 취소는 뺀다. 넘치면 개수로 줄인다', () => {
+test('Task 표시: 완료·진행·대기·막힘만 그리고 취소는 뺀다. 넘치면 개수로 줄인다', () => {
   const tasks = [
     task('1', 'completed'),
     task('2', 'completed'),
@@ -390,25 +393,31 @@ test('Task 이모지: 완료·진행·대기·막힘만 그리고 취소는 뺀�
     task('5', 'blocked'),
     task('6', 'cancelled'),
   ]
-  expect(taskGlyphs(tasks, 10)).toEqual({ text: '▪▪▸▫!', more: 0 })
-  expect(taskGlyphs(tasks, 3)).toEqual({ text: '▪▪▸', more: 2 })
+  const m = TASK_MARKS[TASK_SET]
+  expect(taskGlyphs(tasks, 10)).toEqual({ text: m.completed + m.completed + m.in_progress + m.pending + m.blocked, more: 0 })
+  expect(taskGlyphs(tasks, 3)).toEqual({ text: m.completed + m.completed + m.in_progress, more: 2 })
+  // 기본 세트는 이모지: 완료 🟩, 진행 중 🟨, 시작 전 ⬜, 막힘 🟥
+  expect(TASK_MARKS.emoji).toEqual({ completed: '🟩', in_progress: '🟨', pending: '⬜', blocked: '🟥', cancelled: '' })
+  expect(TASK_SET).toBe('emoji')
 })
 
-test('행 기호는 전부 표시 폭 1칸이고, 두 세트가 같은 상태 key를 가진다', () => {
-  const all = [
+test('기호 폭: 상태 기호·대체 세트는 1칸, 이모지 세트는 Task 하나 2칸. 두 상태 세트가 같은 key를 가진다', () => {
+  const oneCol = [
     ...Object.values(STATUS_SYMBOLS.unicode),
     ...Object.values(STATUS_SYMBOLS.ascii),
-    ...Object.values(TASK_MARKS.unicode),
+    ...Object.values(TASK_MARKS.symbol),
     ...Object.values(TASK_MARKS.ascii),
   ].filter(s => s !== '')
-  for (const s of all) expect(displayWidth(s)).toBe(1)
+  for (const s of oneCol) expect(displayWidth(s)).toBe(1)
+  for (const s of Object.values(TASK_MARKS.emoji).filter(x => x !== '')) expect(displayWidth(s)).toBe(2)
+  expect(TASK_MARK_W).toBe(2)
   expect(Object.keys(STATUS_SYMBOLS.ascii).sort()).toEqual(Object.keys(STATUS_SYMBOLS.unicode).sort())
-  // 사용자가 정한 기호 (설계 확정)
+  // 사용자가 정한 상태 기호 (설계 확정)
   expect(STATUS_SYMBOLS.unicode).toEqual({
     answer: '?', failed: '✗', stale: '◌', running: '⏵', queued: '▫', paused: '▫', done: '✓', cancelled: '-',
   })
   expect(statusSymbol('answer')).toBe(STATUS_SYMBOLS[SYMBOL_SET].answer)
-  // 대기와 쉼은 하나로 합친다. 연결 지연과 끊김도 같은 기호.
+  // 대기와 쉼은 하나로 합친다.
   expect(statusSymbol('queued')).toBe(statusSymbol('paused'))
 })
 
@@ -444,53 +453,77 @@ function mixedViews() {
     ['[10] WBS 현행화', '/home/pyhu26/project/mod-agent-dashboard'],
   ]
   const runs = specs.map(([title, home], i) => {
-    const j = { ...job(`m${i}`, [task('T1', 'completed'), task('T2'), task('T3', 'in_progress')], home), title }
+    // 첫 작업은 Task가 12개라 진행 표시가 길다.
+    const tasks =
+      i === 0
+        ? Array.from({ length: 12 }, (_, k) => task(`T${k}`, k < 6 ? 'completed' : k < 8 ? 'in_progress' : 'pending'))
+        : [task('T1', 'completed'), task('T2'), task('T3', 'in_progress')]
+    const j = { ...job(`m${i}`, tasks, home), title }
     return run(j)
   })
   const rec = records({ runs, sessions: runs.map(r => snap(r)) })
   return latestRuns(rec, NOW)
 }
 
-test('넓은 화면: 어떤 제목·경로여도 진행 표시가 같은 열에서 시작한다', () => {
+test('한 줄 배치: 어떤 폭·제목·경로여도 한 줄이고 진행 표시가 같은 열에서 시작한다', () => {
   const cells = mixedViews().map(rowCells)
-  for (const columns of [92, 100, 140]) {
+  for (const columns of [30, 40, 60, 80, 92, 100, 140]) {
     const avail = columns - 2
-    const w = rowWidths(cells, avail, 12, 22)
+    const w = rowLayout(cells, avail)
     const prefix = rowPrefixWidth(w)
     for (const c of cells) {
-      const progress = progressText(c, avail - prefix)
+      const progress = progressText(c, w.progAvail)
       const line = rowLine(c, w, progress)
+      expect(line.includes('\n')).toBe(false)
       // 진행 표시 앞까지의 칸 수가 모든 행에서 같다.
       expect(displayWidth(line) - displayWidth(progress)).toBe(prefix)
-      // 한 줄이 행 폭을 넘지 않는다.
-      expect(displayWidth(line)).toBeLessThanOrEqual(avail)
+      // 한 줄이 행 폭을 넘지 않는다. (아주 좁은 30칸은 최소 칸 수 때문에 넘을 수 있어 40칸부터 확인)
+      if (columns >= 40) expect(displayWidth(line)).toBeLessThanOrEqual(avail)
+      // 상태 기호는 항상 1칸이다.
+      expect(displayWidth(c.symbol)).toBe(1)
     }
   }
 })
 
-test('좁은 화면: 둘째 줄의 경로 칸 폭이 같아 진행 표시가 같은 열에서 시작한다', () => {
+test('칸이 모자라면 폴더를 먼저, 그다음 진행 표시를 줄이고 번호는 마지막까지 지킨다', () => {
   const cells = mixedViews().map(rowCells)
-  const avail = 40 - 2
-  const w = rowWidths(cells, avail, 4, 16)
-  expect(w.pathW).toBeLessThanOrEqual(16)
-  const progAvail = Math.max(3, avail - 2 - w.pathW - 1)
-  for (const c of cells) {
-    expect(displayWidth(pad(c.path, w.pathW))).toBe(w.pathW)
-    const second = `  ${pad(c.path, w.pathW)} ${progressText(c, progAvail)}`
-    expect(displayWidth(second)).toBeLessThanOrEqual(avail)
-    // 기호는 항상 첫 칸 하나, 그 뒤 공백 하나.
-    expect(displayWidth(c.symbol)).toBe(1)
-  }
+  const natural = rowLayout(cells, 400)
+  // 여유가 있으면 모두 자연 폭.
+  expect(natural.pathW).toBe(Math.min(22, Math.max(...cells.map(c => displayWidth(c.path)))))
+  // 조금 모자라면 폴더만 줄고 진행 표시 자리는 그대로.
+  const need = rowPrefixWidth(natural) + Math.max(...cells.map(c => displayWidth(progressText(c, 999))))
+  const tight = rowLayout(cells, need - 6)
+  expect(tight.pathW).toBeLessThan(natural.pathW)
+  expect(tight.pathW).toBeGreaterThanOrEqual(4)
+  expect(tight.numW).toBe(natural.numW)
+  expect(tight.progAvail).toBeGreaterThanOrEqual(Math.max(...cells.map(c => displayWidth(progressText(c, 999)))))
+  // 많이 모자라면 폴더는 최소 4칸에서 멈추고 진행 표시가 줄어든다.
+  const tiny = rowLayout(cells, 40)
+  expect(tiny.pathW).toBe(4)
+  expect(tiny.progAvail).toBeLessThan(Math.max(...cells.map(c => displayWidth(progressText(c, 999)))))
+  // 번호만 있는 행의 번호 칸은 줄지 않는다.
+  const numbered = mixedViews().map(rowCells).filter(c => /^\d+$/.test(c.label))
+  expect(numbered.length).toBeGreaterThan(0)
+  for (const c of numbered) expect(pad(c.label, tiny.numW).startsWith(c.label)).toBe(true)
 })
 
-test('진행 표시: 넘치면 +N으로 줄이고, Task가 없으면 미정의', () => {
+test('진행 표시: Task 하나 = TASK_MARK_W칸으로 세어 넘치면 +N으로 줄이고, Task가 없으면 미정의', () => {
   const j = job('p', Array.from({ length: 30 }, (_, i) => task(`T${i}`, i < 20 ? 'completed' : 'pending')))
   const r = run(j)
   const c = rowCells(latestRuns(records({ runs: [r], sessions: [snap(r)] }), NOW)[0] as RunView)
-  const t = progressText(c, 14)
-  expect(displayWidth(t)).toBeLessThanOrEqual(14)
-  expect(t).toMatch(/ \+\d+$/)
-  expect(progressText(c, 40)).toBe('▪'.repeat(20) + '▫'.repeat(10))
+  const m = TASK_MARKS[TASK_SET]
+  // 칸이 충분하면 전부: 30개 x TASK_MARK_W칸
+  expect(progressText(c, 30 * TASK_MARK_W)).toBe(m.completed.repeat(20) + m.pending.repeat(10))
+  // 모자라면 앞의 몇 개와 ` +N`. 표시 폭이 칸 수를 넘지 않는다.
+  for (const avail of [8, 14, 25, 40, 59]) {
+    const t = progressText(c, avail)
+    expect(displayWidth(t)).toBeLessThanOrEqual(avail)
+    expect(t).toMatch(/ \+\d+$/)
+  }
+  // 넘친 개수가 정확하다: 보인 Task 수 + N = 30
+  const t = progressText(c, 25)
+  const shown = [...t.replace(/ \+\d+$/, '')].length
+  expect(shown + Number(/\+(\d+)$/.exec(t)?.[1])).toBe(30)
   const empty = job('e', [])
   const re = run(empty)
   expect(progressText(rowCells(latestRuns(records({ runs: [re], sessions: [snap(re)] }), NOW)[0] as RunView), 10)).toBe('미정의')
@@ -521,6 +554,41 @@ test('질문 주인이 가장 늦은 세션이거나 세션이 하나뿐이면 �
   const other = run(job('b', [task('T1')]))
   const otherNew = snap(other, { sessionId: 's-x', collectorEpoch: NOW + 99_000 })
   expect(supersedeQuestions(records({ runs: [r, other], sessions: [owner, otherNew], questions: [q] })).questions[0]?.status).toBe('pending')
+})
+
+test('질문 뒤에 턴이 이어진 기록이 있으면 미해결 질문을 해결로 본다', () => {
+  const j = job('a', [task('T1', 'completed')])
+  const r = run(j)
+  const ev = [
+    { at: NOW + 500, text: '질문 발생' },
+    { at: NOW + 1000, text: '턴 시작' },
+  ]
+  const s = snap(r, { sessionId: 's-q', events: ev })
+  const q = question({ runId: r.runId, sessionId: 's-q', createdAt: NOW + 500 })
+  expect(turnActivityAfter(ev, NOW + 500)).toBe(NOW + 1000)
+  expect(turnActivityAfter(ev, NOW + 1000)).toBeNull()
+  expect(turnActivityAfter([{ at: NOW + 2000, text: '턴 종료(answer)' }], NOW)).toBe(NOW + 2000)
+  const out = supersedeQuestions(records({ runs: [r], sessions: [s], questions: [q] }))
+  expect(out.questions[0]?.status).toBe('resolved')
+  expect(out.questions[0]?.resolvedAt).toBe(NOW + 1000)
+  // 턴 기록이 질문보다 앞서면 아직 열린 질문이다.
+  const early = snap(r, { sessionId: 's-q', events: [{ at: NOW, text: '턴 시작' }, { at: NOW + 500, text: '질문 발생' }] })
+  expect(supersedeQuestions(records({ runs: [r], sessions: [early], questions: [q] })).questions[0]?.status).toBe('pending')
+})
+
+test('열린 질문이 없는데 답변 대기로 남은 기록은 완료 판정을 막지 않는다', () => {
+  const done = job('d', [task('T1', 'completed'), task('T2', 'completed')])
+  const rd = run(done)
+  const vd = latestRuns(records({ runs: [rd], sessions: [snap(rd, { runState: 'waiting_input' })] }), NOW)[0]
+  expect(vd?.runState).toBe('completed')
+  const open = job('o', [task('T1', 'completed'), task('T2')])
+  const ro = run(open)
+  const vo = latestRuns(records({ runs: [ro], sessions: [snap(ro, { runState: 'waiting_input' })] }), NOW)[0]
+  expect(vo?.runState).toBe('paused')
+  // 질문이 정말 열려 있으면 그대로 답변 대기.
+  const q = question({ runId: rd.runId, sessionId: `s-${rd.runId}`, createdAt: NOW })
+  const vq = latestRuns(records({ runs: [rd], sessions: [snap(rd, { runState: 'waiting_input' })], questions: [q] }), NOW)[0]
+  expect(vq?.runState).toBe('waiting_input')
 })
 
 test('폭 계산: 이모지는 2칸', () => {

@@ -1,6 +1,6 @@
 {
   "name": "dashboard",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Agent Dashboard: 여러 터미널의 작업 현황·전체 Task·답변함·Token 사용량을 한 화면에서 본다.",
   "types": "./types/index.d.ts"
 }

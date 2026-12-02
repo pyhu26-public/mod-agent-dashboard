@@ -28,6 +28,7 @@ import {
   homeConflicts,
   latestRuns,
   remainingText,
+  turnActivityAfter,
   unacknowledged,
   viewOfRun,
 } from '../src/domain'
@@ -42,6 +43,7 @@ import {
 } from '../src/importer'
 import {
   K,
+  PREFIX,
   loadRecords,
   makeWriteQueue,
   readJob,
@@ -123,6 +125,11 @@ let environmentId = 'linux'
 let link: RunDefinition | null = null
 let snap: SessionSnapshot | null = null
 const pendingQ = new Map<string, Question>()
+/**
+ * 이 프로세스의 tool.call 훅이 지금 열어 둔 질문 ID. pendingQ에는 있는데 여기에 없는 질문은
+ * 다시 연결하면서 저장소에서 되살린 것이라, 이 프로세스에는 끝을 알려 줄 호출이 없다.
+ */
+const liveCalls = new Set<string>()
 const queue = makeWriteQueue()
 let flushTimer: { cancel: () => void } | null = null
 let heartbeat: { cancel: () => void } | null = null
@@ -248,11 +255,22 @@ async function settleQuestion($: $, qid: string, status: QuestionStatus): Promis
   if (q === undefined) return
   const now = await $.clock.now()
   pendingQ.delete(qid)
+  liveCalls.delete(qid)
   await writeQuestion($, { ...q, status, resolvedAt: now })
   if (snap !== null) {
     addEvent($, status === 'resolved' ? '질문 해결' : '질문 중단', now)
     if (pendingQ.size === 0 && snap.runState === 'waiting_input') setSnap({ runState: 'running' })
     schedulePersist($)
+  }
+}
+
+/**
+ * 되살린 질문(호출이 이 프로세스에 없는 질문)을 해결로 정리한다. 새 턴은 질문 호출이 끝난 뒤에만
+ * 시작되거나 끝나므로, turn.start·turn.complete가 오면 그 질문은 이미 답을 받았거나 건너뛴 것이다.
+ */
+async function settleOrphans($: $): Promise<void> {
+  for (const qid of [...pendingQ.keys()]) {
+    if (!liveCalls.has(qid)) await settleQuestion($, qid, 'resolved')
   }
 }
 
@@ -313,7 +331,9 @@ async function attach($: $, run: RunDefinition, prior: SessionSnapshot | undefin
     events: prior?.events ?? [],
   }
   // 복원한 실행 중 기록을 곧바로 running으로 두지 않는다. 다음 턴이 시작돼야 running이 된다.
-  snap = prior === undefined ? base : { ...base, runState: prior.runState === 'completed' ? 'completed' : 'paused' }
+  // 답변 대기로 멈춘 채 Task가 모두 끝난 기록은 완료로 이어 받는다.
+  const wasDone = prior?.runState === 'completed' || (prior?.runState === 'waiting_input' && canComplete(base.tasks, 0))
+  snap = prior === undefined ? base : { ...base, runState: wasDone ? 'completed' : 'paused' }
   await $.store.set(K.link(sessionId), { runId: run.runId })
   await ensureTool($)
   await refreshAgents($)
@@ -526,6 +546,8 @@ export const register: Register = on => {
       ['adash-import', 'Task Template(.md) 또는 Canvas 노드를 가져온다', '<파일> [노드ID] [--title "이름"] [--update]'],
       ['adash-link', '이 세션을 작업에 연결한다 (인자 없으면 목록)', '[작업ID] [--continue] [--allow-shared-home]'],
       ['adash-unlink', '이 세션의 작업 연결을 끊는다'],
+      ['adash-title', '작업 제목을 바꾼다 (번호는 제목 앞 "02. "에서 뽑는다)', '<작업ID> <새 제목>'],
+      ['adash-resolve', '남은 "답변 필요" 질문을 해결로 바꾼다', '<질문ID 뒤쪽 4자 이상>'],
       ['adash-sync', '원본과 가져온 정의의 차이를 본다', '<작업ID>'],
       ['adash-task', 'Task 상태를 직접 바꾼다', '<TaskID> <pending|in_progress|blocked|completed|cancelled> [근거]'],
       ['adash-diagnose', '빌드·지원 기능·수집 상태를 본다'],
@@ -551,11 +573,16 @@ export const register: Register = on => {
               }
             }
           } else {
-            // 리로드: 아직 열려 있을 수 있는 질문은 메모리에 되살린다.
+            // 다시 연결: 질문 뒤에 턴이 이어진 기록이 있으면 호출은 이미 끝났으므로 해결로 닫는다.
+            // 기록이 없으면 아직 열려 있을 수 있어 되살리되, 이 프로세스에는 호출이 없으므로(liveCalls에 없음)
+            // 다음 턴이 시작·종료될 때 정리한다.
             for (const key of await $.store.keys()) {
               if (!key.startsWith(`${K.question('')}`)) continue
               const q = (await $.store.get(key)) as Question | undefined
-              if (q?.status === 'pending' && q.sessionId === sessionId) pendingQ.set(q.questionId, q)
+              if (q?.status !== 'pending' || q.sessionId !== sessionId) continue
+              const doneAt = prior === undefined ? null : turnActivityAfter(prior.events, q.createdAt)
+              if (doneAt !== null) await $.store.set(key, { ...q, status: 'resolved', resolvedAt: doneAt })
+              else pendingQ.set(q.questionId, q)
             }
           }
           await attach($, run, prior)
@@ -583,6 +610,7 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (link !== null && snap !== null) {
       const now = await $.clock.now()
+      await settleOrphans($)
       // 끝난 실행도 새 턴이 시작되면 다시 일하는 것이다. 명시적 재개로 본다.
       setSnap({ runState: pendingQ.size > 0 ? 'waiting_input' : 'running' })
       addEvent($, '턴 시작', now)
@@ -627,6 +655,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (link !== null && snap !== null) {
       const now = await $.clock.now()
+      await settleOrphans($)
       // 한 응답의 끝이다. 실행 전체 완료로 단정하지 않는다.
       let state: RunState = 'paused'
       if (pendingQ.size > 0) state = 'waiting_input'
@@ -673,6 +702,7 @@ export const register: Register = on => {
     if (link === null || snap === null) return next(e as never)
     const ask = e as unknown as { tool_use_id: string; questions: { question?: unknown; options?: unknown }[] }
     const qid = ask.tool_use_id
+    liveCalls.add(qid)
     try {
       if (!pendingQ.has(qid)) {
         const now = await $.clock.now()
@@ -972,6 +1002,68 @@ export const register: Register = on => {
         (taken > 0 ? `\n이전 세션이 남긴 미해결 질문 ${taken}건을 중단 처리했습니다.` : '') +
         (job.homeError !== null ? `\nHome 오류: ${job.homeError}` : ''),
     }
+  })
+
+  // 이미 만든 작업의 제목을 바꾼다. 작업 정의와 그 작업의 모든 실행 기록(화면이 읽는 스냅샷)을 함께 고친다.
+  on('command.run', { command: 'adash-title' }, async ($, e) => {
+    const m = /^\s*(\S+)\s+([\s\S]+?)\s*$/.exec(e.args)
+    if (m === null) return { text: '사용법: /adash-title <작업ID> <새 제목>\n예: /adash-title j-ec8f46d9 01. WBS 현행화' }
+    const jobId = m[1] as string
+    let title = (m[2] as string).replace(/\s+/g, ' ')
+    if (/^(["']).*\1$/.test(title)) title = title.slice(1, -1).trim()
+    if (!jobId.startsWith('j-')) return { text: `작업 ID는 j-로 시작합니다: "${jobId}". /adash-link 로 목록을 볼 수 있습니다.` }
+    if (title === '') return { text: '새 제목이 비어 있습니다.' }
+    if (title.length > 200) return { text: '제목이 너무 깁니다(200자 이하).' }
+    const job = await readJob($, jobId)
+    if (job === undefined) return { text: `작업 ${jobId}를 찾지 못했습니다. /adash-link 로 목록을 확인하세요.` }
+    if (job.title === title) return { text: `이미 같은 제목입니다: "${title}"` }
+    const now = await $.clock.now()
+    const history = [...(job.titleHistory ?? []), { title: job.title, changedAt: now }].slice(-20)
+    let runs = 0
+    await queue.run(async () => {
+      await $.store.set(K.job(jobId), { ...job, title, titleHistory: history })
+      for (const key of await $.store.keys()) {
+        if (!key.startsWith(`${PREFIX}run:`) || !key.endsWith(':definition')) continue
+        const r = (await $.store.get(key)) as RunDefinition | undefined
+        if (r?.jobId !== jobId) continue
+        await $.store.set(key, { ...r, definitionSnapshot: { ...r.definitionSnapshot, title, titleHistory: history } })
+        runs += 1
+      }
+    })
+    if (link !== null && link.jobId === jobId) {
+      link = { ...link, definitionSnapshot: { ...link.definitionSnapshot, title, titleHistory: history } }
+    }
+    if ((await read($, view)).isViewer) void refresh($, true)
+    return {
+      text: `제목을 바꿨습니다 (${jobId}, 실행 기록 ${runs}개): "${job.title}" → "${title}"\n되돌리려면: /adash-title ${jobId} ${job.title}`,
+    }
+  })
+
+  // 고장난 질문이 남았을 때 쓰는 수동 정리. 저장소의 미해결 질문을 ID 끝자리로 찾아 해결로 바꾼다.
+  on('command.run', { command: 'adash-resolve' }, async ($, e) => {
+    const key = parseArgs(e.args).pos[0]
+    if (key === undefined || key.length < 4) {
+      return { text: '질문 ID(뒤쪽 4자 이상)를 적어 주세요. 답변함의 "질문 …" 뒤 글자입니다. 예: /adash-resolve e4Ly1MXA' }
+    }
+    const hits: Question[] = []
+    for (const k of await $.store.keys()) {
+      if (!k.startsWith(K.question(''))) continue
+      const q = (await $.store.get(k)) as Question | undefined
+      if (q?.status === 'pending' && q.questionId.endsWith(key)) hits.push(q)
+    }
+    if (hits.length === 0) return { text: `"${key}"로 끝나는 미해결 질문이 없습니다.` }
+    if (hits.length > 1) {
+      return { text: `여러 질문이 맞습니다. 더 긴 ID를 적어 주세요:\n${hits.map(h => h.questionId).join('\n')}` }
+    }
+    const q = hits[0] as Question
+    const now = await $.clock.now()
+    if (q.sessionId === sessionId && pendingQ.has(q.questionId)) {
+      await settleQuestion($, q.questionId, 'resolved')
+    } else {
+      await writeQuestion($, { ...q, status: 'resolved', resolvedAt: now })
+    }
+    if ((await read($, view)).isViewer) void refresh($, true)
+    return { text: `해결로 바꿨습니다: ${q.questionId}` }
   })
 
   on('command.run', { command: 'adash-unlink' }, async $ => {

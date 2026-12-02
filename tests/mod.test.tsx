@@ -36,9 +36,12 @@ const PANE = {
 
 /** 테스트가 세션이 바뀐 것처럼 보이게 하려고 바꾸는 값. world()를 부를 때마다 처음 값으로 돌아간다. */
 let SESSION_ID = 'sess-0001-aaaa'
+/** fs.read가 돌려주는 원본 글. 테스트가 원본이 바뀐 것처럼 보이게 하려고 바꾼다. */
+let SOURCE_TEXT = ''
 
 function world(on: On, template = TEMPLATE, seed: Record<string, unknown> = {}) {
   SESSION_ID = 'sess-0001-aaaa'
+  SOURCE_TEXT = template
   const clock = mock.clock(on, { now: NOW })
   mock.store(on, seed)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -55,7 +58,7 @@ function world(on: On, template = TEMPLATE, seed: Record<string, unknown> = {}) 
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
-  on('fs.read', () => ({ value: template }))
+  on('fs.read', () => ({ value: SOURCE_TEXT }))
   return clock
 }
 
@@ -164,7 +167,7 @@ test('연결 → 질문 중에는 답변 필요, 해결되면 해제. 확인은 
   await after.unmount()
 })
 
-test('좁은 화면에서도 타이틀·잔여 수가 보인다 (표 → 압축 목록)', async ($, on) => {
+test('좁은 화면에서도 타이틀·진행 표시가 한 줄에 보인다', async ($, on) => {
   const run = runner($)
   world(on)
   await $.session.start(START)
@@ -175,8 +178,9 @@ test('좁은 화면에서도 타이틀·잔여 수가 보인다 (표 → 압축 
   const narrow = { ...PANE, props: { ...PANE.props, bodyColumns: 40 } }
   const ui = await $.ui.mount({ ...narrow, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Task \[2\/3\]/ })).toBeDefined()
-  // 둘째 줄에 폴더 이름(경로의 마지막 폴더)과 Task 진행 표시(남음·완료·남음)가 함께 나온다. Agent·Token은 행에 없다.
-  expect(await ui.find({ type: 'Text', text: /temp +▫▪▫/ })).toBeDefined()
+  // 좁아도 작업 하나는 한 줄이다: 폴더 이름(경로의 마지막 폴더)과 Task 진행 표시(시작 전·완료·시작 전)가 같은 행에 나온다.
+  expect(await ui.find({ type: 'Text', text: /temp/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /⬜🟩⬜/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /미수집|K\b/ })).toBeUndefined()
   expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
   await ui.unmount()
@@ -192,8 +196,8 @@ test('넓은 화면: 상태 기호·제목·경로·Task 진행 표시만 한 �
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /▫▪▫/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /미수집|K\b|✅|🟩/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /⬜🟩⬜/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /미수집|K\b/ })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -254,6 +258,191 @@ test('이어받으면 이전 세션이 남긴 질문은 중단 처리되고 답�
 
   release()
   await asking
+})
+
+test('/adash-title: 제목을 바꾸면 작업 정의와 실행 기록이 함께 바뀌고 번호가 행에 나온다', async ($, on) => {
+  const run = runner($)
+  world(on)
+  await $.session.start(START)
+  const jobId = jobIdOf((await run('adash-import', '/t/a.md')).text)
+  await run('adash-link', jobId)
+
+  const out = await run('adash-title', `${jobId} 02. 화면별 메뉴얼 기능`)
+  expect(out.text).toContain('제목을 바꿨습니다')
+  expect(out.text).toContain('"통합 테스트 자동화" → "02. 화면별 메뉴얼 기능"')
+  // 이전 제목으로 되돌리는 명령을 알려 준다.
+  expect(out.text).toContain(`/adash-title ${jobId} 통합 테스트 자동화`)
+  // 연결 목록(작업 정의)에도 바뀐 제목이 나온다.
+  await run('adash-unlink')
+  expect((await run('adash-link')).text).toContain('02. 화면별 메뉴얼 기능')
+
+  await run('adash-link', `${jobId} --continue`)
+  await run('adash')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // 행에는 제목 전체가 아니라 번호 `02`만 나온다.
+  expect(await ui.find({ type: 'Text', text: /^ 02 *$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', text: /화면별 메뉴얼 기능/ })).toBeUndefined()
+  await ui.unmount()
+
+  // 되돌리기: 이전 제목으로 다시 바꾸면 번호가 없어져 제목 전체가 나온다.
+  await run('adash-title', `${jobId} 통합 테스트 자동화`)
+  const back = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await back.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
+  await back.unmount()
+})
+
+test('/adash-title: 잘못된 입력은 아무것도 바꾸지 않는다', async ($, on) => {
+  const run = runner($)
+  world(on)
+  await $.session.start(START)
+  const jobId = jobIdOf((await run('adash-import', '/t/a.md')).text)
+  expect((await run('adash-title')).text).toContain('사용법')
+  expect((await run('adash-title', jobId)).text).toContain('사용법')
+  expect((await run('adash-title', 'xyz 새 제목')).text).toContain('j-로 시작')
+  expect((await run('adash-title', 'j-00000000 새 제목')).text).toContain('찾지 못했습니다')
+  expect((await run('adash-title', `${jobId} 통합 테스트 자동화`)).text).toContain('이미 같은 제목')
+  expect((await run('adash-link')).text).toContain('통합 테스트 자동화')
+})
+
+test('/adash-import --update: 바꾼 제목이 원래 제목으로 되돌아가지 않는다', async ($, on) => {
+  const run = runner($)
+  world(on)
+  await $.session.start(START)
+  const jobId = jobIdOf((await run('adash-import', '/t/a.md')).text)
+  await run('adash-title', `${jobId} 04. 화면별 메뉴얼 열기 기능`)
+  // 원본에 Task가 늘어난 상황에서 --update로 다시 가져온다.
+  SOURCE_TEXT = `${TEMPLATE}\n- [ ] [T04] 새로 생긴 Task`
+  const out = await run('adash-import', '/t/a.md --update')
+  expect(out.text).toContain('갱신했습니다')
+  expect(out.text).toContain('04. 화면별 메뉴얼 열기 기능')
+  const list = (await run('adash-link')).text
+  expect(list).toContain('04. 화면별 메뉴얼 열기 기능')
+  expect(list).not.toContain('통합 테스트 자동화')
+})
+
+/**
+ * 질문이 열린 채 프로세스가 끝나 다시 연결되는 상황을 저장소에 미리 넣어 둔다.
+ * 세션은 sess-0001-aaaa(테스트의 현재 세션), Task는 모두 완료, 기록은 답변 대기에서 멈춰 있다.
+ */
+const STUCK_Q = 'toolu_01DLFLYGLB4rH2Bne4Ly1MXA'
+function stuckQuestion(extraEvents: { at: number; text: string }[]) {
+  const tasks = [
+    { taskId: 'S1', sourceTaskId: 'S1', title: '끝난 일 1', state: 'completed', assigneeAgentId: null, approvalRequired: false, evidenceRefs: [] },
+    { taskId: 'S2', sourceTaskId: 'S2', title: '끝난 일 2', state: 'completed', assigneeAgentId: null, approvalRequired: false, evidenceRefs: [] },
+  ]
+  const job = {
+    schemaVersion: 1,
+    jobId: 'j-stuck000',
+    title: '멈춘 질문 작업',
+    sourceRef: { kind: 'markdown', path: '/x/stuck.md' },
+    sourceRevision: 'r',
+    home: '/home/pyhu26/project/stuck',
+    homeError: null,
+    environmentId: 'wsl',
+    prompt: '',
+    refs: [],
+    tasks,
+    warnings: [],
+    importedAt: NOW - 100_000,
+  }
+  const run = {
+    schemaVersion: 1,
+    runId: 'r-stuck000',
+    jobId: 'j-stuck000',
+    definitionSnapshot: job,
+    createdAt: NOW - 100_000,
+    ownerSessionId: 'sess-0001-aaaa',
+    terminalRef: { cwd: job.home, surface: 'terminal' },
+  }
+  const snap = {
+    schemaVersion: 1,
+    runId: 'r-stuck000',
+    sessionId: 'sess-0001-aaaa',
+    collectorEpoch: NOW - 90_000,
+    sequence: 9,
+    runState: 'waiting_input',
+    connectivity: 'connected',
+    tasks,
+    agents: [],
+    agentsCollected: false,
+    usage: { totals: null, byAgent: {}, minutes: {}, seen: [], observedSteps: 0, missingSteps: 0, firstObservedAt: null },
+    contextPercent: null,
+    updatedAt: NOW - 1000,
+    heartbeatAt: NOW - 1000,
+    cwd: job.home,
+    events: [{ at: NOW - 80_000, text: '질문 발생' }, ...extraEvents],
+  }
+  const question = {
+    questionId: STUCK_Q,
+    revision: 1,
+    runId: 'r-stuck000',
+    sessionId: 'sess-0001-aaaa',
+    kind: 'ask',
+    text: 'UI 소스 폴더가 어디인가요?',
+    options: [],
+    sourceCallId: STUCK_Q,
+    status: 'pending',
+    createdAt: NOW - 80_000,
+    resolvedAt: null,
+  }
+  return {
+    'ad:v1:job:j-stuck000:definition': job,
+    'ad:v1:run:r-stuck000:definition': run,
+    'ad:v1:run:r-stuck000:session:sess-0001-aaaa': snap,
+    'ad:v1:link:sess-0001-aaaa': { runId: 'r-stuck000' },
+    [`ad:v1:question:${STUCK_Q}`]: question,
+  }
+}
+
+test('버그: 질문 뒤 턴이 이어진 기록이 있으면 다시 연결할 때 해결로 닫고 완료로 보인다', async ($, on) => {
+  const run = runner($)
+  world(on, TEMPLATE, stuckQuestion([{ at: NOW - 60_000, text: '턴 시작' }, { at: NOW - 30_000, text: '턴 종료(answer)' }]))
+  await $.session.start(START)
+  await run('adash')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /답변 \[0\/0\]/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\?$/ })).toBeUndefined()
+  // Task가 모두 끝났으므로 진행 중이 아니라 완료다(완료 작업은 기본 목록에서 숨는다).
+  expect(await ui.find({ type: 'Text', text: /진행 \[0\]/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Task \[0\/2\]/ })).toBeDefined()
+  await ui.unmount()
+  // 저장소의 질문도 해결로 닫혔다. 수동 정리 명령이 더 할 일이 없다.
+  expect((await run('adash-resolve', 'e4Ly1MXA')).text).toContain('미해결 질문이 없습니다')
+})
+
+test('버그: 기록이 없어 되살린 질문은 새 턴이 시작되면 해결로 정리된다', async ($, on) => {
+  const run = runner($)
+  const clock = world(on, TEMPLATE, stuckQuestion([]))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await $.session.start(START)
+  await run('adash')
+  const before = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // 이 프로세스에는 질문 호출이 없지만, 턴이 이어지기 전까지는 열린 질문으로 보인다.
+  expect(await before.find({ type: 'Text', text: /답변 \[1\/1\]/ })).toBeDefined()
+  await before.unmount()
+
+  await $.turn.start({ text: '계속해 주세요', turnId: 't-1' })
+  await clock.advance(400)
+  await run('adash')
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await after.find({ type: 'Text', text: /답변 \[0\/0\]/ })).toBeDefined()
+  await after.unmount()
+  expect((await run('adash-resolve', 'e4Ly1MXA')).text).toContain('미해결 질문이 없습니다')
+})
+
+test('/adash-resolve: 남은 질문을 ID 끝자리로 해결로 바꾼다', async ($, on) => {
+  const run = runner($)
+  world(on, TEMPLATE, stuckQuestion([]))
+  await $.session.start(START)
+  await run('adash')
+  expect((await run('adash-resolve')).text).toContain('질문 ID')
+  expect((await run('adash-resolve', 'abc')).text).toContain('질문 ID')
+  expect((await run('adash-resolve', 'zzzzzzzz')).text).toContain('미해결 질문이 없습니다')
+  expect((await run('adash-resolve', 'e4Ly1MXA')).text).toContain('해결로 바꿨습니다')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /답변 \[0\/0\]/ })).toBeDefined()
+  await ui.unmount()
 })
 
 /** 다른 터미널에서 이미 진행 중인 실행을 저장소에 미리 넣어 둔다. */

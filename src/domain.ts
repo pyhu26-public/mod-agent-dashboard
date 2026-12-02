@@ -81,13 +81,23 @@ export const STATUS_SYMBOLS = {
   ascii: { answer: '?', failed: 'x', stale: '?', running: '>', queued: '.', paused: '.', done: '✓', cancelled: '-' },
 } as const
 
-/** Task 하나를 한 칸 기호로. 취소한 Task는 그리지 않는다(분모에서도 빠진다). */
-export const TASK_MARKS: Record<'unicode' | 'ascii', Record<TaskState, string>> = {
-  unicode: { completed: '▪', in_progress: '▸', pending: '▫', blocked: '!', cancelled: '' },
+/**
+ * Task 하나를 표시 기호 하나로. 취소한 Task는 그리지 않는다(분모에서도 빠진다).
+ * 'emoji'는 2칸, 'symbol'(▪▸▫!)과 'ascii'(#+.!)는 1칸이다. 이모지가 깨지는 환경에서는 TASK_SET을 바꾼다.
+ * 열 맞춤은 표시 폭 기준으로 계산하므로 어느 세트든 줄이 어긋나지 않는다.
+ */
+export const TASK_SET: 'emoji' | 'symbol' | 'ascii' = 'emoji'
+
+export const TASK_MARKS: Record<'emoji' | 'symbol' | 'ascii', Record<TaskState, string>> = {
+  emoji: { completed: '🟩', in_progress: '🟨', pending: '⬜', blocked: '🟥', cancelled: '' },
+  symbol: { completed: '▪', in_progress: '▸', pending: '▫', blocked: '!', cancelled: '' },
   ascii: { completed: '#', in_progress: '+', pending: '.', blocked: '!', cancelled: '' },
 }
 
-export const TASK_GLYPH: Record<TaskState, string> = TASK_MARKS[SYMBOL_SET]
+export const TASK_GLYPH: Record<TaskState, string> = TASK_MARKS[TASK_SET]
+
+/** Task 하나가 차지하는 칸 수. */
+export const TASK_MARK_W: number = displayWidth(TASK_GLYPH.completed)
 
 export function statusSymbol(key: string): string {
   const table: Record<string, string> = STATUS_SYMBOLS[SYMBOL_SET]
@@ -143,22 +153,29 @@ export function rowPrefixWidth(w: { numW: number; pathW: number }): number {
   return 1 + 1 + w.numW + 1 + w.pathW + 1
 }
 
+export type RowLayout = { numW: number; pathW: number; progAvail: number }
+
+const MIN_PATH = 4
+const MIN_PROGRESS = 6
+
 /**
- * 한 화면(쪽)의 열 폭. 번호·경로 칸은 그 쪽에서 가장 긴 값에 맞추되 남는 폭을 넘지 않는다.
- * 같은 쪽의 모든 행이 같은 폭을 쓰므로 진행 표시가 위아래로 같은 열에서 시작한다.
- * width는 행에 쓸 수 있는 전체 칸 수(테두리 제외), minProgress는 진행 표시에 남겨 둘 최소 칸 수.
+ * 한 화면(쪽)의 열 폭. 한 작업은 항상 한 줄이다: `기호 번호 폴더 진행`.
+ * 번호(없으면 제목)·폴더 칸은 그 쪽에서 가장 긴 값에 맞추고, 같은 쪽의 모든 행이 같은 폭을 쓰므로
+ * 진행 표시가 위아래로 같은 열에서 시작한다. avail은 행에 쓸 수 있는 전체 칸 수(테두리 제외).
+ * 칸이 모자라면 폴더를 먼저 줄이고(최소 4칸), 그다음 진행 표시를 줄인다(넘치면 ` +N`).
+ * 상태 기호는 줄이지 않고, 번호·제목 칸은 그래도 모자랄 때 마지막으로만 줄인다.
  */
-export function rowWidths(
-  cells: readonly RowCells[],
-  width: number,
-  minProgress: number,
-  maxPath = 22,
-): { numW: number; pathW: number } {
+export function rowLayout(cells: readonly RowCells[], avail: number, maxPath = 22): RowLayout {
   const longest = (f: (c: RowCells) => string): number => cells.reduce((m, c) => Math.max(m, displayWidth(f(c))), 0)
-  const pathW = Math.min(maxPath, Math.max(1, longest(c => c.path)))
-  const room = Math.max(2, width - (1 + 1 + 1 + pathW + 1) - minProgress)
-  const numW = Math.min(room, Math.max(2, longest(c => c.label)))
-  return { numW, pathW }
+  const label = Math.max(2, longest(c => c.label))
+  const path = Math.min(maxPath, Math.max(1, longest(c => c.path)))
+  const progress = cells.reduce((m, c) => Math.max(m, displayWidth(progressText(c, Number.POSITIVE_INFINITY))), 0)
+  const free = Math.max(0, avail - 4) // 상태 기호 1칸 + 칸 사이 공백 3칸을 뺀 폭
+  if (label + path + progress <= free) return { numW: label, pathW: path, progAvail: free - label - path }
+  const pathW = Math.max(Math.min(path, MIN_PATH), free - label - progress)
+  const progAvail = Math.max(MIN_PROGRESS, free - label - pathW)
+  const numW = label + pathW + progAvail > free ? Math.max(2, free - pathW - progAvail) : label
+  return { numW, pathW, progAvail }
 }
 
 /** 한 줄 글자. 번호·경로는 표시 폭(한글 2칸) 기준으로 자르고 채운다. */
@@ -166,11 +183,24 @@ export function rowLine(c: RowCells, w: { numW: number; pathW: number }, progres
   return `${c.symbol} ${pad(c.label, w.numW)} ${pad(c.path, w.pathW)} ${progress}`
 }
 
-/** 진행 표시 글자. avail칸 안에 들어가게 하고 넘치면 ` +N`으로 줄인다. Task가 없으면 `미정의`. */
+/**
+ * 진행 표시 글자. avail칸(표시 폭) 안에 들어가게 하고, 넘치면 Task 개수를 줄여 ` +N`을 붙인다.
+ * Task 하나는 TASK_MARK_W칸으로 센다. Task가 없으면 `미정의`.
+ */
 export function progressText(c: RowCells, avail: number): string {
   if (c.valid === 0) return '미정의'
   const visible = c.tasks.filter(t => t.state !== 'cancelled').length
-  const max = visible <= avail ? visible : Math.max(0, avail - 4)
+  let max = visible
+  if (visible * TASK_MARK_W > avail) {
+    max = 0
+    for (let n = visible - 1; n >= 0; n -= 1) {
+      const suffix = ` +${visible - n}`.length
+      if (n * TASK_MARK_W + suffix <= avail) {
+        max = n
+        break
+      }
+    }
+  }
   const g = taskGlyphs(c.tasks, max)
   return g.text + (g.more > 0 ? ` +${g.more}` : '')
 }
@@ -354,6 +384,9 @@ export function viewOfRun(
   // 질문이 남아 있으면 세션이 아직 끝나지 않았다는 뜻이다. 완료로 보이지 않게 한다.
   if (pending.length > 0 && runState !== 'failed' && runState !== 'cancelled') {
     runState = 'waiting_input'
+  } else if (runState === 'waiting_input') {
+    // 열린 질문이 없는데 기록만 답변 대기로 남은 경우. 멈춘 질문이 완료 판정을 막지 않게 한다.
+    runState = canComplete(tasks, 0) ? 'completed' : 'paused'
   }
   return {
     run,
@@ -371,20 +404,37 @@ export function viewOfRun(
 }
 
 /**
+ * 질문이 생긴 뒤(since 이후) 세션이 새 턴을 시작했거나 끝낸 시각. 없으면 null.
+ * 질문 호출은 사용자가 답하거나 건너뛰어야 끝나고, 턴은 그 뒤에야 이어지므로 이 기록이 있으면 호출은 끝난 것이다.
+ */
+export function turnActivityAfter(events: readonly { at: number; text: string }[], since: number): number | null {
+  for (const ev of events) {
+    if (ev.at > since && (ev.text === '턴 시작' || ev.text.startsWith('턴 종료'))) return ev.at
+  }
+  return null
+}
+
+/**
  * 같은 작업(run)에 더 늦게 시작한 다른 세션이 붙어 있으면, 옛 세션이 남긴 미해결 질문은
  * 이어받으면서 사라진 것으로 보고 `dismissed`(중단)로 바꿔 돌려준다.
  * 저장소는 건드리지 않고 읽은 값만 바꾼다. 질문 주인 세션이 가장 늦게 시작했다면 그대로 둔다.
  */
 export function supersedeQuestions(rec: Records): Records {
   const epochOf = new Map<string, number>()
+  const ownerOf = new Map<string, SessionSnapshot>()
   const newest = new Map<string, SessionSnapshot>()
   for (const s of rec.sessions) {
     epochOf.set(`${s.runId}:${s.sessionId}`, s.collectorEpoch)
+    ownerOf.set(`${s.runId}:${s.sessionId}`, s)
     const cur = newest.get(s.runId)
     if (cur === undefined || s.collectorEpoch > cur.collectorEpoch) newest.set(s.runId, s)
   }
   rec.questions = rec.questions.map(q => {
     if (q.status !== 'pending') return q
+    // 질문 뒤에 주인 세션이 새 턴을 진행했다면 질문 호출은 이미 끝난 것이다. 해결로 본다.
+    const owner = ownerOf.get(`${q.runId}:${q.sessionId}`)
+    const doneAt = owner === undefined ? null : turnActivityAfter(owner.events, q.createdAt)
+    if (doneAt !== null) return { ...q, status: 'resolved' as const, resolvedAt: doneAt }
     const latest = newest.get(q.runId)
     if (latest === undefined || latest.sessionId === q.sessionId) return q
     const ownerEpoch = epochOf.get(`${q.runId}:${q.sessionId}`) ?? q.createdAt

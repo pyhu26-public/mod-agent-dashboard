@@ -26,8 +26,7 @@ import {
   progressText,
   remainingText,
   rowCells,
-  rowPrefixWidth,
-  rowWidths,
+  rowLayout,
   sortRuns,
   sparkline,
   summarize,
@@ -35,7 +34,7 @@ import {
   usageText,
   viewOfRun,
 } from './domain'
-import type { RunView, Totals } from './domain'
+import type { RowLayout, RunView, Totals } from './domain'
 
 type Els = Elements['terminal']
 
@@ -237,15 +236,13 @@ function Pager(a: PaneArgs, total: number, size: number): RenderChildren {
 /** 행 테두리·안쪽 여백이 차지하는 칸 수. 행에 쓸 수 있는 폭 = 화면 폭 - ROW_FRAME. */
 const ROW_FRAME = 2
 
-type RowWidths = { numW: number; pathW: number; progAvail: number }
-
 /**
- * 세션 한 줄 (넓은 화면): `? 02 …/project/temp ▪▪▪▸▫▫`
- * 순서는 상태 기호 · 번호(번호가 없으면 제목) · 경로 · Task 진행 표시.
- * 번호·경로 칸 폭은 한 쪽의 모든 행이 같아서 진행 표시가 위아래로 같은 열에서 시작한다.
- * 좁은 화면은 두 줄: `? 02` / `  …/project/temp ▪▪▪▸▫▫` (둘째 줄의 진행 표시도 같은 열).
+ * 세션 한 줄 (화면 폭과 상관없이 작업 하나는 한 줄): `? 02 temp 🟩🟩🟩🟨🟨`
+ * 순서는 상태 기호 · 번호(번호가 없으면 제목) · 폴더 이름 · Task 진행 표시.
+ * 열 폭은 한 쪽의 모든 행이 같아서 진행 표시가 위아래로 같은 열에서 시작한다.
+ * 칸이 모자라면 폴더, 진행 표시 순으로 줄인다. (rowLayout)
  */
-function JobRow(a: PaneArgs, v: RunView, isWide: boolean, w: RowWidths, hasFresh: boolean): RenderChildren {
+function JobRow(a: PaneArgs, v: RunView, w: RowLayout, hasFresh: boolean): RenderChildren {
   const { Box, Button, Text } = a.els
   const c = rowCells(v)
   const st = symbolStyle(c.key)
@@ -254,31 +251,16 @@ function JobRow(a: PaneArgs, v: RunView, isWide: boolean, w: RowWidths, hasFresh
   const isPulsing = isAnswer && hasFresh && a.pulse > 0 && a.view.motionEnabled && a.pulse % 2 === 1
   const select = (): void =>
     a.act.setView(s => ({ ...s, selectedRunId: v.run.runId, tab: 'detail', page: 0 }))
-  const progress = progressText(c, w.progAvail)
-  const symbol = (
-    <Text color={st.color} bold={st.bold} dimColor={st.dim} inverse={isPulsing}>
-      {c.symbol}
-    </Text>
-  )
 
-  const body = isWide ? (
+  const body = (
     <Button key={`row-${v.run.runId}`} plain onPress={select}>
-      {symbol}
+      <Text color={st.color} bold={st.bold} dimColor={st.dim} inverse={isPulsing}>
+        {c.symbol}
+      </Text>
       <Text bold> {pad(c.label, w.numW)}</Text>
       <Text dimColor> {pad(c.path, w.pathW)}</Text>
-      <Text> {progress}</Text>
+      <Text> {progressText(c, w.progAvail)}</Text>
     </Button>
-  ) : (
-    <Box flexDirection="column">
-      <Button key={`row-${v.run.runId}`} plain onPress={select}>
-        {symbol}
-        <Text bold> {clip(c.label, Math.max(8, a.columns - ROW_FRAME - 2))}</Text>
-      </Button>
-      <Text dimColor>
-        {'  '}
-        {pad(c.path, w.pathW)} {progress}
-      </Text>
-    </Box>
   )
 
   if (!isAnswer) {
@@ -298,7 +280,6 @@ function JobRow(a: PaneArgs, v: RunView, isWide: boolean, w: RowWidths, hasFresh
 
 function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
   const { Box, Text } = a.els
-  const isWide = a.columns >= WIDE
   const v = a.view
   const filtered = sortRuns(views).filter(r =>
     matchesFilter(r, {
@@ -309,15 +290,11 @@ function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
       archivedJobIds: v.archivedJobIds,
     }),
   )
-  const size = isWide ? Math.max(4, a.rows - 18) : Math.max(2, Math.floor((a.rows - 18) / 4))
+  const size = Math.max(4, a.rows - 18)
   const page = Math.min(v.page, Math.max(0, Math.ceil(filtered.length / size) - 1))
   const slice = filtered.slice(page * size, page * size + size)
-  // 열 폭은 이 쪽의 행들이 함께 쓴다. 넓은 화면은 한 줄, 좁은 화면은 둘째 줄에 경로·진행 표시.
-  const cells = slice.map(rowCells)
-  const avail = a.columns - ROW_FRAME
-  const base = rowWidths(cells, avail, isWide ? 12 : 4, isWide ? 22 : 16)
-  const progAvail = isWide ? avail - rowPrefixWidth(base) : Math.max(3, avail - 2 - base.pathW - 1)
-  const w: RowWidths = { ...base, progAvail }
+  // 열 폭은 이 쪽의 행들이 함께 쓴다. 폭이 좁아도 한 줄이다: 폴더, 진행 표시 순으로 줄인다.
+  const w = rowLayout(slice.map(rowCells), a.columns - ROW_FRAME)
   const fresh = new Set(unacknowledged(a.records.questions, v.acknowledged).map(q => q.runId))
   return (
     <Box flexDirection="column">
@@ -328,7 +305,7 @@ function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
             : '조건에 맞는 작업이 없습니다. 필터를 바꿔 보세요.'}
         </Text>
       )}
-      {slice.map(r => JobRow(a, r, isWide, w, fresh.has(r.run.runId)))}
+      {slice.map(r => JobRow(a, r, w, fresh.has(r.run.runId)))}
       {Pager(a, filtered.length, size)}
     </Box>
   )
@@ -497,7 +474,9 @@ function QuestionBox(a: PaneArgs, q: Question, title: string, canOpen: boolean):
       </Box>
       <Text>{clip(q.text, Math.max(30, a.columns - 6))}</Text>
       {q.options.length > 0 && <Text dimColor>선택지: {clip(q.options.join(' / '), Math.max(30, a.columns - 12))}</Text>}
-      <Text dimColor>세션 {q.sessionId.slice(0, 8)} · 답변은 원래 터미널에서 합니다.</Text>
+      <Text dimColor>
+        세션 {q.sessionId.slice(0, 8)} · 질문 {q.questionId.slice(-8)} · 답변은 원래 터미널에서 합니다.
+      </Text>
       <Box gap={1}>
         {!isAcked && <Button key={`ack-${q.questionId}`} label="확인" onPress={() => a.act.ack(q)} />}
         {canOpen && (
