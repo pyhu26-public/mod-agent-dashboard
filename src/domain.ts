@@ -68,16 +68,33 @@ export function remainingShort(c: TaskCounts): string {
   return c.valid === 0 ? '미정의' : `${c.remaining}/${c.valid}`
 }
 
-/** Task 하나를 이모지 한 칸으로. 취소한 Task는 그리지 않는다(분모에서도 빠진다). */
-export const TASK_GLYPH: Record<TaskState, string> = {
-  completed: '✅',
-  in_progress: '🟩',
-  pending: '⬜',
-  blocked: '🟥',
-  cancelled: '',
+// ---------------------------------------------------------------- 행 기호
+// 행에 쓰는 기호는 전부 여기에 모은다. 모두 표시 폭 1칸이어야 한다(East Asian Width가 Na 또는 N).
+// ●■▶ 같은 Ambiguous 문자와 이모지는 터미널에 따라 2칸이 되어 열이 어긋나므로 쓰지 않는다.
+// 글꼴에서 기호가 깨지면 SYMBOL_SET을 'ascii'로 바꾼다.
+
+export const SYMBOL_SET: 'unicode' | 'ascii' = 'unicode'
+
+/** 상태 배지 key(badgeOf)별 한 칸 기호. 대기와 쉼은 하나로 합쳤다. */
+export const STATUS_SYMBOLS = {
+  unicode: { answer: '?', failed: '✗', stale: '◌', running: '⏵', queued: '▫', paused: '▫', done: '✓', cancelled: '-' },
+  ascii: { answer: '?', failed: 'x', stale: '?', running: '>', queued: '.', paused: '.', done: '✓', cancelled: '-' },
+} as const
+
+/** Task 하나를 한 칸 기호로. 취소한 Task는 그리지 않는다(분모에서도 빠진다). */
+export const TASK_MARKS: Record<'unicode' | 'ascii', Record<TaskState, string>> = {
+  unicode: { completed: '▪', in_progress: '▸', pending: '▫', blocked: '!', cancelled: '' },
+  ascii: { completed: '#', in_progress: '+', pending: '.', blocked: '!', cancelled: '' },
 }
 
-/** `✅✅✅🟩🟩`. max개를 넘으면 앞의 max개만 그리고 나머지 개수를 돌려준다. */
+export const TASK_GLYPH: Record<TaskState, string> = TASK_MARKS[SYMBOL_SET]
+
+export function statusSymbol(key: string): string {
+  const table: Record<string, string> = STATUS_SYMBOLS[SYMBOL_SET]
+  return table[key] ?? '?'
+}
+
+/** `▪▪▪▸▫▫`. max개를 넘으면 앞의 max개만 그리고 나머지 개수를 돌려준다. */
 export function taskGlyphs(tasks: readonly TaskItem[], max: number): { text: string; more: number } {
   const shown = tasks.filter(t => t.state !== 'cancelled')
   return {
@@ -87,6 +104,75 @@ export function taskGlyphs(tasks: readonly TaskItem[], max: number): { text: str
       .join(''),
     more: Math.max(0, shown.length - max),
   }
+}
+
+/**
+ * 제목이 번호로 시작하면 번호만 돌려준다. 없으면 null.
+ * `02. 제목` `2 - 제목` `[02] 제목` `3) 제목` -> `02` `2` `02` `3`.
+ * `2024년 계획` `3D 모델링` `1.2 개요`처럼 번호가 아닌 숫자는 건드리지 않는다.
+ */
+export function jobNumber(title: string): string | null {
+  const t = title.trim()
+  const m = /^\[(\d+)\]/.exec(t) ?? /^(\d+)\s*[.\-–—:)](?!\d)/.exec(t)
+  return m?.[1] ?? null
+}
+
+/** `/home/a/project/temp` -> `temp`, `C:\work\app\` -> `app`. 폴더가 하나도 없으면 원래 값. */
+export function folderName(home: string): string {
+  const parts = home.split(/[\\/]+/).filter(p => p !== '')
+  return parts[parts.length - 1] ?? home
+}
+
+/** 행의 한 칸 기호 · 번호(없으면 제목) · 경로 · 진행 표시. 값은 글자로만 만든다. */
+export type RowCells = { key: string; symbol: string; label: string; path: string; tasks: readonly TaskItem[]; valid: number }
+
+export function rowCells(v: RunView): RowCells {
+  const b = badgeOf(v)
+  return {
+    key: b.key,
+    symbol: statusSymbol(b.key),
+    label: jobNumber(v.job.title) ?? v.job.title,
+    path: folderName(v.job.home),
+    tasks: v.tasks,
+    valid: v.counts.valid,
+  }
+}
+
+/** 상태 기호 1칸 + 공백 1칸 + 번호 칸 + 공백 + 경로 칸 + 공백. 진행 표시는 이 폭 뒤에서 시작한다. */
+export function rowPrefixWidth(w: { numW: number; pathW: number }): number {
+  return 1 + 1 + w.numW + 1 + w.pathW + 1
+}
+
+/**
+ * 한 화면(쪽)의 열 폭. 번호·경로 칸은 그 쪽에서 가장 긴 값에 맞추되 남는 폭을 넘지 않는다.
+ * 같은 쪽의 모든 행이 같은 폭을 쓰므로 진행 표시가 위아래로 같은 열에서 시작한다.
+ * width는 행에 쓸 수 있는 전체 칸 수(테두리 제외), minProgress는 진행 표시에 남겨 둘 최소 칸 수.
+ */
+export function rowWidths(
+  cells: readonly RowCells[],
+  width: number,
+  minProgress: number,
+  maxPath = 22,
+): { numW: number; pathW: number } {
+  const longest = (f: (c: RowCells) => string): number => cells.reduce((m, c) => Math.max(m, displayWidth(f(c))), 0)
+  const pathW = Math.min(maxPath, Math.max(1, longest(c => c.path)))
+  const room = Math.max(2, width - (1 + 1 + 1 + pathW + 1) - minProgress)
+  const numW = Math.min(room, Math.max(2, longest(c => c.label)))
+  return { numW, pathW }
+}
+
+/** 한 줄 글자. 번호·경로는 표시 폭(한글 2칸) 기준으로 자르고 채운다. */
+export function rowLine(c: RowCells, w: { numW: number; pathW: number }, progress: string): string {
+  return `${c.symbol} ${pad(c.label, w.numW)} ${pad(c.path, w.pathW)} ${progress}`
+}
+
+/** 진행 표시 글자. avail칸 안에 들어가게 하고 넘치면 ` +N`으로 줄인다. Task가 없으면 `미정의`. */
+export function progressText(c: RowCells, avail: number): string {
+  if (c.valid === 0) return '미정의'
+  const visible = c.tasks.filter(t => t.state !== 'cancelled').length
+  const max = visible <= avail ? visible : Math.max(0, avail - 4)
+  const g = taskGlyphs(c.tasks, max)
+  return g.text + (g.more > 0 ? ` +${g.more}` : '')
 }
 
 // ---------------------------------------------------------------- Agent 집계

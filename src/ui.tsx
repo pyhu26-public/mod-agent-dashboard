@@ -23,13 +23,14 @@ import {
   latestRuns,
   matchesFilter,
   pad,
+  progressText,
   remainingText,
-  shortHome,
+  rowCells,
+  rowPrefixWidth,
+  rowWidths,
   sortRuns,
   sparkline,
-  sumTotals,
   summarize,
-  taskGlyphs,
   unacknowledged,
   usageText,
   viewOfRun,
@@ -97,11 +98,22 @@ function badgeColor(key: string): string | undefined {
   return undefined
 }
 
-function questionSummary(v: RunView, now: number): string {
-  const q = v.pending[0]
-  if (q === undefined) return ''
-  const more = v.pending.length > 1 ? ` 외 ${v.pending.length - 1}건` : ''
-  return `${clip(q.text, 60)}${more} · ${formatWait(now - q.createdAt)}`
+/** 행의 상태 기호 색. 색이 없어도 기호 모양으로 구분된다. */
+function symbolStyle(key: string): { color?: string; bold?: boolean; dim?: boolean } {
+  switch (key) {
+    case 'answer':
+      return { color: 'error', bold: true }
+    case 'failed':
+      return { color: 'error' }
+    case 'stale':
+      return { color: 'warning' }
+    case 'running':
+      return { color: 'success' }
+    case 'done':
+      return { color: 'success', dim: true }
+    default:
+      return { dim: true } // 대기·쉼·취소: 회색
+  }
 }
 
 // ------------------------------------------------------------------ 공통 요약
@@ -222,71 +234,49 @@ function Pager(a: PaneArgs, total: number, size: number): RenderChildren {
 
 // ------------------------------------------------------------------ 작업별 현황
 
-/** 행 하나에 그리는 Task 이모지 최대 개수. 넘으면 ` +N`으로 줄인다. */
-const GLYPH_MAX = 10
-/** 각 칸의 폭. 줄을 맞추려고 바깥쪽에서 채운다. */
-const W_STATUS = 8 // [! 답변]
-const W_HOME = 18 // […/project/temp]
-const W_AGENT = 5 // [12]
-const W_TOKEN = 8 // [737K+] [미수집]
+/** 행 테두리·안쪽 여백이 차지하는 칸 수. 행에 쓸 수 있는 폭 = 화면 폭 - ROW_FRAME. */
+const ROW_FRAME = 2
 
-/** 행의 [Home] [Agent] [Token] 칸과 Task 이모지 줄. 못 읽은 값은 0이 아니라 미수집(?)으로 둔다. */
-function sessionCells(v: RunView): { home: string; agent: string; token: string; glyphs: string } {
-  const led = v.snap?.usage
-  const token =
-    led === undefined || led.totals === null
-      ? '[미수집]'
-      : `[${formatTokens(sumTotals(led.totals))}${led.missingSteps > 0 ? '+' : ''}]`
-  const g = taskGlyphs(v.tasks, GLYPH_MAX)
-  return {
-    home: `[${shortHome(v.job.home)}]`,
-    agent: `[${v.agents.collected ? v.agents.total : '?'}]`,
-    token,
-    glyphs: v.counts.valid === 0 ? '미정의' : g.text + (g.more > 0 ? ` +${g.more}` : ''),
-  }
-}
+type RowWidths = { numW: number; pathW: number; progAvail: number }
 
 /**
- * 세션 한 줄: `[! 답변] [제목] […/project/temp] [2] [737K] ✅✅✅🟩🟩`
- * 순서는 [상태] [제목] [경로] [Agent 수] [Token] Task 이모지.
- * Agent는 Main과 하위 Agent를 더한 전체 수, Token은 관측한 입력·출력·캐시 합, `+`는 일부 미수집.
+ * 세션 한 줄 (넓은 화면): `? 02 …/project/temp ▪▪▪▸▫▫`
+ * 순서는 상태 기호 · 번호(번호가 없으면 제목) · 경로 · Task 진행 표시.
+ * 번호·경로 칸 폭은 한 쪽의 모든 행이 같아서 진행 표시가 위아래로 같은 열에서 시작한다.
+ * 좁은 화면은 두 줄: `? 02` / `  …/project/temp ▪▪▪▸▫▫` (둘째 줄의 진행 표시도 같은 열).
  */
-function JobRow(a: PaneArgs, v: RunView, isWide: boolean, titleWidth: number, hasFresh: boolean): RenderChildren {
+function JobRow(a: PaneArgs, v: RunView, isWide: boolean, w: RowWidths, hasFresh: boolean): RenderChildren {
   const { Box, Button, Text } = a.els
-  const b = badgeOf(v)
-  const color = badgeColor(b.key)
-  const isAnswer = b.key === 'answer'
-  // 새 질문이 있을 때만 배지 밝기를 1초 간격으로 바꾼다. 글자는 항상 읽힌다.
+  const c = rowCells(v)
+  const st = symbolStyle(c.key)
+  const isAnswer = c.key === 'answer'
+  // 새 질문이 있을 때만 기호를 1초 간격으로 반전한다. 모양은 그대로라 항상 읽힌다.
   const isPulsing = isAnswer && hasFresh && a.pulse > 0 && a.view.motionEnabled && a.pulse % 2 === 1
-  const now = a.records.builtAt
   const select = (): void =>
     a.act.setView(s => ({ ...s, selectedRunId: v.run.runId, tab: 'detail', page: 0 }))
-  const badge = `[${b.mark} ${b.label}]`
-  const conn = v.connectivity === 'connected' || v.runState === 'completed' ? '' : ` (${CONN_LABEL[v.connectivity]})`
-  const c = sessionCells(v)
+  const progress = progressText(c, w.progAvail)
+  const symbol = (
+    <Text color={st.color} bold={st.bold} dimColor={st.dim} inverse={isPulsing}>
+      {c.symbol}
+    </Text>
+  )
 
   const body = isWide ? (
     <Button key={`row-${v.run.runId}`} plain onPress={select}>
-      <Text color={color} bold={isAnswer} inverse={isPulsing}>
-        {pad(badge, W_STATUS)}
-      </Text>
-      <Text bold> {`[${pad(v.job.title + conn, titleWidth)}]`}</Text>
-      <Text dimColor> {pad(c.home, W_HOME)}</Text>
-      <Text> {pad(c.agent, W_AGENT)}</Text>
-      <Text> {pad(c.token, W_TOKEN)}</Text>
-      <Text> {c.glyphs}</Text>
+      {symbol}
+      <Text bold> {pad(c.label, w.numW)}</Text>
+      <Text dimColor> {pad(c.path, w.pathW)}</Text>
+      <Text> {progress}</Text>
     </Button>
   ) : (
     <Box flexDirection="column">
       <Button key={`row-${v.run.runId}`} plain onPress={select}>
-        <Text color={color} bold={isAnswer} inverse={isPulsing}>
-          {badge}
-        </Text>
-        <Text bold> {`[${v.job.title}${conn}]`}</Text>
+        {symbol}
+        <Text bold> {clip(c.label, Math.max(8, a.columns - ROW_FRAME - 2))}</Text>
       </Button>
       <Text dimColor>
         {'  '}
-        {c.home} {c.agent} {c.token} {c.glyphs}
+        {pad(c.path, w.pathW)} {progress}
       </Text>
     </Box>
   )
@@ -298,14 +288,10 @@ function JobRow(a: PaneArgs, v: RunView, isWide: boolean, titleWidth: number, ha
       </Box>
     )
   }
-  // 답변 필요: 고정 테두리 + 질문 요약 + 대기 시간. 확인해도 해결 전까지 유지된다.
+  // 답변 필요: 고정 테두리. 질문 내용·대기 시간은 행에 쓰지 않고 답변함에서 본다.
   return (
-    <Box key={`wrap-${v.run.runId}`} flexDirection="column" borderStyle="round" borderColor="warning" paddingX={0}>
+    <Box key={`wrap-${v.run.runId}`} flexDirection="column" borderStyle="round" borderColor="error" paddingX={0}>
       {body}
-      <Text color="warning">
-        {'  '}
-        {questionSummary(v, now)}
-      </Text>
     </Box>
   )
 }
@@ -326,10 +312,12 @@ function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
   const size = isWide ? Math.max(4, a.rows - 18) : Math.max(2, Math.floor((a.rows - 18) / 4))
   const page = Math.min(v.page, Math.max(0, Math.ceil(filtered.length / size) - 1))
   const slice = filtered.slice(page * size, page * size + size)
-  // 제목 칸 = 전체 폭 - (상태·경로·Agent·Token 칸, 칸 사이 공백 5, 제목 괄호 2, 테두리 2) - Task 이모지 칸
-  const maxValid = slice.reduce((m, r) => Math.max(m, r.counts.valid), 0)
-  const glyphCols = Math.max(6, Math.min(maxValid, GLYPH_MAX) * 2 + (maxValid > GLYPH_MAX ? 4 : 0))
-  const titleWidth = Math.max(12, a.columns - (W_STATUS + W_HOME + W_AGENT + W_TOKEN + 5 + 2 + 2) - glyphCols)
+  // 열 폭은 이 쪽의 행들이 함께 쓴다. 넓은 화면은 한 줄, 좁은 화면은 둘째 줄에 경로·진행 표시.
+  const cells = slice.map(rowCells)
+  const avail = a.columns - ROW_FRAME
+  const base = rowWidths(cells, avail, isWide ? 12 : 4, isWide ? 22 : 16)
+  const progAvail = isWide ? avail - rowPrefixWidth(base) : Math.max(3, avail - 2 - base.pathW - 1)
+  const w: RowWidths = { ...base, progAvail }
   const fresh = new Set(unacknowledged(a.records.questions, v.acknowledged).map(q => q.runId))
   return (
     <Box flexDirection="column">
@@ -340,7 +328,7 @@ function JobsTab(a: PaneArgs, views: RunView[]): RenderChildren {
             : '조건에 맞는 작업이 없습니다. 필터를 바꿔 보세요.'}
         </Text>
       )}
-      {slice.map(r => JobRow(a, r, isWide, titleWidth, fresh.has(r.run.runId)))}
+      {slice.map(r => JobRow(a, r, isWide, w, fresh.has(r.run.runId)))}
       {Pager(a, filtered.length, size)}
     </Box>
   )

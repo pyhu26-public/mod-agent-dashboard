@@ -9,8 +9,12 @@ import type {
   SessionSnapshot,
   TaskItem,
 } from '../types'
+import type { RunView } from '../src/domain'
 import {
   STALE_MS,
+  STATUS_SYMBOLS,
+  SYMBOL_SET,
+  TASK_MARKS,
   applyUsage,
   badgeOf,
   canComplete,
@@ -20,14 +24,22 @@ import {
   displayWidth,
   effectiveConnectivity,
   emptyLedger,
+  folderName,
   formatWait,
   homeConflicts,
+  jobNumber,
   latestRuns,
   matchesFilter,
   pad,
+  progressText,
   remainingText,
+  rowCells,
+  rowLine,
+  rowPrefixWidth,
+  rowWidths,
   sortRuns,
   sparkline,
+  statusSymbol,
   summarize,
   supersedeQuestions,
   taskGlyphs,
@@ -378,8 +390,110 @@ test('Task 이모지: 완료·진행·대기·막힘만 그리고 취소는 뺀�
     task('5', 'blocked'),
     task('6', 'cancelled'),
   ]
-  expect(taskGlyphs(tasks, 10)).toEqual({ text: '✅✅🟩⬜🟥', more: 0 })
-  expect(taskGlyphs(tasks, 3)).toEqual({ text: '✅✅🟩', more: 2 })
+  expect(taskGlyphs(tasks, 10)).toEqual({ text: '▪▪▸▫!', more: 0 })
+  expect(taskGlyphs(tasks, 3)).toEqual({ text: '▪▪▸', more: 2 })
+})
+
+test('행 기호는 전부 표시 폭 1칸이고, 두 세트가 같은 상태 key를 가진다', () => {
+  const all = [
+    ...Object.values(STATUS_SYMBOLS.unicode),
+    ...Object.values(STATUS_SYMBOLS.ascii),
+    ...Object.values(TASK_MARKS.unicode),
+    ...Object.values(TASK_MARKS.ascii),
+  ].filter(s => s !== '')
+  for (const s of all) expect(displayWidth(s)).toBe(1)
+  expect(Object.keys(STATUS_SYMBOLS.ascii).sort()).toEqual(Object.keys(STATUS_SYMBOLS.unicode).sort())
+  // 사용자가 정한 기호 (설계 확정)
+  expect(STATUS_SYMBOLS.unicode).toEqual({
+    answer: '?', failed: '✗', stale: '◌', running: '⏵', queued: '▫', paused: '▫', done: '✓', cancelled: '-',
+  })
+  expect(statusSymbol('answer')).toBe(STATUS_SYMBOLS[SYMBOL_SET].answer)
+  // 대기와 쉼은 하나로 합친다. 연결 지연과 끊김도 같은 기호.
+  expect(statusSymbol('queued')).toBe(statusSymbol('paused'))
+})
+
+test('번호: 제목이 번호로 시작할 때만 번호를 뽑는다', () => {
+  expect(jobNumber('02. 화면별 메뉴얼 기능')).toBe('02')
+  expect(jobNumber('2 - 제목')).toBe('2')
+  expect(jobNumber('[02] 제목')).toBe('02')
+  expect(jobNumber('3) 제목')).toBe('3')
+  expect(jobNumber('  07: 앞에 공백')).toBe('07')
+  // 번호가 아닌 숫자, 번호가 없는 제목은 그대로(null)
+  expect(jobNumber('화면별 메뉴얼 기능')).toBeNull()
+  expect(jobNumber('2024년 계획')).toBeNull()
+  expect(jobNumber('3D 모델링')).toBeNull()
+  expect(jobNumber('1.2 개요')).toBeNull()
+  expect(jobNumber('AI 예측 02.')).toBeNull()
+})
+
+test('경로 칸: 세션 Home의 마지막 폴더 이름만 표시한다', () => {
+  expect(folderName('/home/pyhu26/project/temp')).toBe('temp')
+  expect(folderName('/home/u/project/temp/')).toBe('temp')
+  expect(folderName('C:\\work\\app')).toBe('app')
+  expect(folderName('/home/u/프로젝트/한글폴더')).toBe('한글폴더')
+  expect(folderName('/')).toBe('/')
+  expect(folderName('')).toBe('')
+})
+
+/** 제목·경로 길이와 한글 폭이 제각각인 작업 여러 개를 만든다. */
+function mixedViews() {
+  const specs: [string, string][] = [
+    ['02. 화면별 메뉴얼 기능', '/home/pyhu26/project/temp'],
+    ['통합 테스트 자동화 아주 길고 긴 제목입니다 정말로 깁니다', '/home/u/프로젝트/한글경로입니다'],
+    ['AI 예측', '/a/b'],
+    ['[10] WBS 현행화', '/home/pyhu26/project/mod-agent-dashboard'],
+  ]
+  const runs = specs.map(([title, home], i) => {
+    const j = { ...job(`m${i}`, [task('T1', 'completed'), task('T2'), task('T3', 'in_progress')], home), title }
+    return run(j)
+  })
+  const rec = records({ runs, sessions: runs.map(r => snap(r)) })
+  return latestRuns(rec, NOW)
+}
+
+test('넓은 화면: 어떤 제목·경로여도 진행 표시가 같은 열에서 시작한다', () => {
+  const cells = mixedViews().map(rowCells)
+  for (const columns of [92, 100, 140]) {
+    const avail = columns - 2
+    const w = rowWidths(cells, avail, 12, 22)
+    const prefix = rowPrefixWidth(w)
+    for (const c of cells) {
+      const progress = progressText(c, avail - prefix)
+      const line = rowLine(c, w, progress)
+      // 진행 표시 앞까지의 칸 수가 모든 행에서 같다.
+      expect(displayWidth(line) - displayWidth(progress)).toBe(prefix)
+      // 한 줄이 행 폭을 넘지 않는다.
+      expect(displayWidth(line)).toBeLessThanOrEqual(avail)
+    }
+  }
+})
+
+test('좁은 화면: 둘째 줄의 경로 칸 폭이 같아 진행 표시가 같은 열에서 시작한다', () => {
+  const cells = mixedViews().map(rowCells)
+  const avail = 40 - 2
+  const w = rowWidths(cells, avail, 4, 16)
+  expect(w.pathW).toBeLessThanOrEqual(16)
+  const progAvail = Math.max(3, avail - 2 - w.pathW - 1)
+  for (const c of cells) {
+    expect(displayWidth(pad(c.path, w.pathW))).toBe(w.pathW)
+    const second = `  ${pad(c.path, w.pathW)} ${progressText(c, progAvail)}`
+    expect(displayWidth(second)).toBeLessThanOrEqual(avail)
+    // 기호는 항상 첫 칸 하나, 그 뒤 공백 하나.
+    expect(displayWidth(c.symbol)).toBe(1)
+  }
+})
+
+test('진행 표시: 넘치면 +N으로 줄이고, Task가 없으면 미정의', () => {
+  const j = job('p', Array.from({ length: 30 }, (_, i) => task(`T${i}`, i < 20 ? 'completed' : 'pending')))
+  const r = run(j)
+  const c = rowCells(latestRuns(records({ runs: [r], sessions: [snap(r)] }), NOW)[0] as RunView)
+  const t = progressText(c, 14)
+  expect(displayWidth(t)).toBeLessThanOrEqual(14)
+  expect(t).toMatch(/ \+\d+$/)
+  expect(progressText(c, 40)).toBe('▪'.repeat(20) + '▫'.repeat(10))
+  const empty = job('e', [])
+  const re = run(empty)
+  expect(progressText(rowCells(latestRuns(records({ runs: [re], sessions: [snap(re)] }), NOW)[0] as RunView), 10)).toBe('미정의')
 })
 
 test('더 늦게 시작한 세션이 있으면 옛 세션의 미해결 질문은 중단으로 본다', () => {

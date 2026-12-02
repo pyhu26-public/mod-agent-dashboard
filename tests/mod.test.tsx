@@ -136,7 +136,9 @@ test('연결 → 질문 중에는 답변 필요, 해결되면 해제. 확인은 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /답변 \[1\/1\]/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /\[! 답변\]/ })).toBeDefined()
+    // 답변 필요 행: 한 칸 기호 `?` 하나. 질문 내용·대기 시간 줄은 행에 없다.
+    expect(await ui.find({ type: 'Text', text: /^\?$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /계속할까요/ })).toBeUndefined()
     await ui.unmount()
   }
 
@@ -173,10 +175,27 @@ test('좁은 화면에서도 타이틀·잔여 수가 보인다 (표 → 압축 
   const narrow = { ...PANE, props: { ...PANE.props, bodyColumns: 40 } }
   const ui = await $.ui.mount({ ...narrow, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Task \[2\/3\]/ })).toBeDefined()
-  // 한 줄에 [경로] [Agent] [Token]과 Task 이모지(완료 1·나머지 2)가 함께 나온다.
-  expect(await ui.find({ type: 'Text', text: /\[미수집\].*✅/ })).toBeDefined()
+  // 둘째 줄에 폴더 이름(경로의 마지막 폴더)과 Task 진행 표시(남음·완료·남음)가 함께 나온다. Agent·Token은 행에 없다.
+  expect(await ui.find({ type: 'Text', text: /temp +▫▪▫/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /미수집|K\b/ })).toBeUndefined()
   expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('넓은 화면: 상태 기호·제목·경로·Task 진행 표시만 한 줄에 나온다', async ($, on) => {
+  const run = runner($)
+  world(on)
+  await $.session.start(START)
+  const jobId = jobIdOf((await run('adash-import', '/t/a.md')).text)
+  await run('adash-link', jobId)
+  await run('adash')
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /▫▪▫/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /미수집|K\b|✅|🟩/ })).toBeUndefined()
+    await ui.unmount()
+  }
 })
 
 test('연결을 끊고 다시 연결하면 새 실행이 된다', async ($, on) => {
@@ -230,7 +249,7 @@ test('이어받으면 이전 세션이 남긴 질문은 중단 처리되고 답�
   await run('adash')
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await after.find({ type: 'Text', text: /답변 \[0\/0\]/ })).toBeDefined()
-  expect(await after.find({ type: 'Text', text: /\[! 답변\]/ })).toBeUndefined()
+  expect(await after.find({ type: 'Text', text: /^\?$/ })).toBeUndefined()
   await after.unmount()
 
   release()
