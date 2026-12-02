@@ -396,8 +396,8 @@ test('Task 표시: 완료·진행·대기·막힘만 그리고 취소는 뺀다.
   const m = TASK_MARKS[TASK_SET]
   expect(taskGlyphs(tasks, 10)).toEqual({ text: m.completed + m.completed + m.in_progress + m.pending + m.blocked, more: 0 })
   expect(taskGlyphs(tasks, 3)).toEqual({ text: m.completed + m.completed + m.in_progress, more: 2 })
-  // 기본 세트는 이모지: 완료 🟩, 진행 중 🟨, 시작 전 ⬜, 막힘 🟥
-  expect(TASK_MARKS.emoji).toEqual({ completed: '🟩', in_progress: '🟨', pending: '⬜', blocked: '🟥', cancelled: '' })
+  // 기본 세트는 이모지: 완료 ✅(체크), 진행 중 🟨, 시작 전 🔳, 막힘 🟥
+  expect(TASK_MARKS.emoji).toEqual({ completed: '✅', in_progress: '🟨', pending: '🔳', blocked: '🟥', cancelled: '' })
   expect(TASK_SET).toBe('emoji')
 })
 

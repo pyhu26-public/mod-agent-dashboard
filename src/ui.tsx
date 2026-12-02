@@ -237,7 +237,7 @@ function Pager(a: PaneArgs, total: number, size: number): RenderChildren {
 const ROW_FRAME = 2
 
 /**
- * 세션 한 줄 (화면 폭과 상관없이 작업 하나는 한 줄): `? 02 temp 🟩🟩🟩🟨🟨`
+ * 세션 한 줄 (화면 폭과 상관없이 작업 하나는 한 줄): `? 02 temp ✅✅✅🟨🟨`
  * 순서는 상태 기호 · 번호(번호가 없으면 제목) · 폴더 이름 · Task 진행 표시.
  * 열 폭은 한 쪽의 모든 행이 같아서 진행 표시가 위아래로 같은 열에서 시작한다.
  * 칸이 모자라면 폴더, 진행 표시 순으로 줄인다. (rowLayout)

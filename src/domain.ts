@@ -89,7 +89,7 @@ export const STATUS_SYMBOLS = {
 export const TASK_SET: 'emoji' | 'symbol' | 'ascii' = 'emoji'
 
 export const TASK_MARKS: Record<'emoji' | 'symbol' | 'ascii', Record<TaskState, string>> = {
-  emoji: { completed: '🟩', in_progress: '🟨', pending: '⬜', blocked: '🟥', cancelled: '' },
+  emoji: { completed: '✅', in_progress: '🟨', pending: '🔳', blocked: '🟥', cancelled: '' },
   symbol: { completed: '▪', in_progress: '▸', pending: '▫', blocked: '!', cancelled: '' },
   ascii: { completed: '#', in_progress: '+', pending: '.', blocked: '!', cancelled: '' },
 }

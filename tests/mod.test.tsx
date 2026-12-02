@@ -180,7 +180,7 @@ test('좁은 화면에서도 타이틀·진행 표시가 한 줄에 보인다', 
   expect(await ui.find({ type: 'Text', text: /Task \[2\/3\]/ })).toBeDefined()
   // 좁아도 작업 하나는 한 줄이다: 폴더 이름(경로의 마지막 폴더)과 Task 진행 표시(시작 전·완료·시작 전)가 같은 행에 나온다.
   expect(await ui.find({ type: 'Text', text: /temp/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /⬜🟩⬜/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /🔳✅🔳/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /미수집|K\b/ })).toBeUndefined()
   expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
   await ui.unmount()
@@ -196,7 +196,7 @@ test('넓은 화면: 상태 기호·제목·경로·Task 진행 표시만 한 �
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Button', text: /통합 테스트 자동화/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /⬜🟩⬜/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /🔳✅🔳/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /미수집|K\b/ })).toBeUndefined()
     await ui.unmount()
   }
